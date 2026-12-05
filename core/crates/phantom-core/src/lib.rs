@@ -47,6 +47,10 @@ pub const RAMP_GRACE_US: u64 = 3_000_000;
 /// Con `forgiving`, uno svuotamento isolato (nessun altro da questo tempo) non abbassa il bitrate (µs): su 5G un blocco
 /// della radio di mezzo secondo è normale e non dice nulla sulla banda; due ravvicinati sì.
 pub const DRAIN_FORGIVE_US: u64 = 20_000_000;
+/// Quanto indietro si guarda la coda di invio per riconoscere un blocco del collegamento (µs).
+pub const STALL_LOOKBACK_US: u64 = 2_000_000;
+/// Coda ferma per almeno questo tempo di fila = blocco del collegamento, non poca banda (µs).
+pub const STALL_MIN_US: u64 = 250_000;
 
 /// Pacchetti audio in attesa sul client: coda corta per evitare accumulo di latenza.
 const MAX_PENDING_AUDIO: usize = 64;
@@ -294,6 +298,12 @@ pub struct Host {
     dropper: SourceDropper,
     /// Inizio dell'ultimo periodo di avvio dovuto a un ritorno dal background (non all'apertura).
     resume_started_us: Option<u64>,
+    /// Byte video messi in coda dall'inizio (per misurare quanto esce dalla coda, vedi [`Host::queue_stalled`]).
+    sent_total: u64,
+    /// Campioni della coda di invio a ogni frame: (istante, `sent_total` prima del frame, byte in coda).
+    queue_samples: VecDeque<(u64, u64, usize)>,
+    /// Svuotamenti dovuti a un blocco del collegamento (coda ferma), sul totale di [`Host::queue_drains`].
+    stall_drains: u64,
     stats: HostStats,
     rate: RateController,
     /// Dimensione del gruppo di parità secondo le perdite riportate dal client.
@@ -337,6 +347,9 @@ impl Host {
             last_drain_us: None,
             dropper: SourceDropper::new(),
             resume_started_us: None,
+            sent_total: 0,
+            queue_samples: VecDeque::new(),
+            stall_drains: 0,
             stats: HostStats::default(),
             rate,
             fec: fec::AdaptiveFec::new(cfg_fec_group),
@@ -633,14 +646,20 @@ impl Host {
             plan.paused = true;
             return plan;
         }
+        self.queue_samples.push_back((now_us, self.sent_total, queued_bytes));
+        while self.queue_samples.front().is_some_and(|&(t, _, _)| now_us.saturating_sub(t) > STALL_LOOKBACK_US) {
+            self.queue_samples.pop_front();
+        }
         let window_ms = if self.in_ramp(now_us) { pacing::RAMP_QUEUE_WINDOW_MS } else { link.queue_window_ms() };
         let limit = self.dropper.limit_bytes(self.target_bitrate_bps(), window_ms, capacity_bytes * 4 / 5);
         let drains = self.dropper.drains();
         let outcome = self.dropper.decide(queued_bytes, limit, key);
         if self.dropper.drains() > drains {
             // coda oltre la soglia: congestione anche se il client non l'ha ancora vista (in P2P uno svuotamento
-            // isolato è un blocco della radio e non abbassa il bitrate)
-            self.on_queue_drain(now_us, link != LinkKind::Lan);
+            // isolato, o dovuto a un blocco della radio, non abbassa il bitrate)
+            let forgiving = link != LinkKind::Lan;
+            let stalled = forgiving && self.queue_stalled(now_us);
+            self.on_queue_drain_cause(now_us, forgiving, stalled);
             plan.drain_started = true;
         }
         if outcome.request_keyframe {
@@ -653,6 +672,7 @@ impl Host {
     /// Un frame è stato spedito (`bytes` byte in datagrammi); `overflows` dice quanti datagrammi hanno costretto il
     /// trasporto a buttarne di più vecchi già in coda. Restituisce `true` se è partito uno svuotamento.
     pub fn frame_sent(&mut self, now_us: u64, key: bool, bytes: usize, overflows: u32, link: LinkKind) -> bool {
+        self.sent_total = self.sent_total.saturating_add(bytes as u64);
         if key {
             self.dropper.on_keyframe_sent(bytes);
         }
@@ -663,10 +683,38 @@ impl Host {
         let drains = self.dropper.drains();
         self.dropper.on_queue_overflow();
         if self.dropper.drains() > drains {
-            self.on_queue_drain(now_us, link != LinkKind::Lan);
+            let forgiving = link != LinkKind::Lan;
+            let stalled = forgiving && self.queue_stalled(now_us);
+            self.on_queue_drain_cause(now_us, forgiving, stalled);
             return true;
         }
         false
+    }
+
+    /// `true` se negli ultimi [`STALL_LOOKBACK_US`] la coda di invio è rimasta ferma (piena e senza che uscisse quasi
+    /// nulla) per almeno [`STALL_MIN_US`] di fila: è un blocco del collegamento (la radio del 5G che si ferma, nessuna
+    /// conferma che torna), non una banda più bassa del bitrate. Con poca banda la coda cresce ma continua a uscire.
+    pub fn queue_stalled(&self, now_us: u64) -> bool {
+        // «quasi nulla»: meno di un decimo di quello che il bitrate obiettivo farebbe uscire nello stesso tempo
+        let per_us = self.target_bitrate_bps() as f64 / 8.0 / 1e6 / 10.0;
+        let mut run = 0u64;
+        let mut longest = 0u64;
+        let mut prev: Option<&(u64, u64, usize)> = None;
+        for s in self.queue_samples.iter().filter(|&&(t, _, _)| now_us.saturating_sub(t) <= STALL_LOOKBACK_US) {
+            if let Some(&(t0, sent0, q0)) = prev {
+                let (t1, sent1, q1) = *s;
+                let dt = t1.saturating_sub(t0);
+                let out = (sent1.saturating_sub(sent0)) as f64 - (q1 as f64 - q0 as f64);
+                if q0 > 0 && out <= per_us * dt as f64 {
+                    run += dt;
+                    longest = longest.max(run);
+                } else {
+                    run = 0;
+                }
+            }
+            prev = Some(s);
+        }
+        longest >= STALL_MIN_US
     }
 
     /// Frame saltati finora dallo scarto alla sorgente.
@@ -679,12 +727,27 @@ impl Host {
         self.dropper.drains()
     }
 
+    /// Svuotamenti dovuti a un blocco del collegamento (vedi [`Host::queue_stalled`]): non hanno abbassato il bitrate.
+    pub fn stall_drains(&self) -> u64 {
+        self.stall_drains
+    }
+
     /// La coda di invio è stata svuotata (frame saltati, si riparte da un keyframe). Abbassa il bitrate come
     /// [`rate::RateController::on_send_stall`], tranne durante il periodo di avvio ([`Host::in_ramp`]) e, con `forgiving`
     /// (P2P), per uno svuotamento isolato ([`DRAIN_FORGIVE_US`]). Restituisce `true` se il bitrate è stato abbassato.
     pub fn on_queue_drain(&mut self, now_us: u64, forgiving: bool) -> bool {
+        self.on_queue_drain_cause(now_us, forgiving, false)
+    }
+
+    /// Come [`Host::on_queue_drain`]; con `stalled` (la coda era ferma per un blocco del collegamento, vedi
+    /// [`Host::queue_stalled`]) il bitrate non scende: nei test del 02/12 su 5G gli svuotamenti ogni ~5 s per i blocchi
+    /// della radio tenevano il bitrate al minimo (1 Mbit/s) per 35 minuti, anche con la banda per molto di più.
+    pub fn on_queue_drain_cause(&mut self, now_us: u64, forgiving: bool, stalled: bool) -> bool {
         let previous = self.last_drain_us.replace(now_us);
-        if self.in_ramp(now_us) {
+        if stalled {
+            self.stall_drains += 1;
+        }
+        if self.in_ramp(now_us) || stalled {
             return false;
         }
         if forgiving && previous.is_none_or(|t| now_us.saturating_sub(t) >= DRAIN_FORGIVE_US) {
@@ -2092,6 +2155,55 @@ mod queue_drain {
         let ack = host.on_datagram(0, &hello).remove(0);
         client.on_datagram(0, &ack);
         (host, client)
+    }
+
+    /// Coda ferma (piena e senza uscite) per più di 250 ms: blocco del collegamento, il bitrate non scende. Coda che
+    /// cresce ma continua a uscire: poca banda, il bitrate scende.
+    #[test]
+    fn a_stalled_queue_is_told_apart_from_missing_bandwidth() {
+        let frame = 20_000usize;
+        let step = 33_333u64;
+        // blocco: dopo 1 s normale la coda smette di uscire per 600 ms (gli svuotamenti che `plan_frame` fa intanto
+        // non tagliano)
+        let (mut host, _c) = opened();
+        let start = host.target_bitrate_bps();
+        let mut queued = 0usize;
+        let mut t = 10_000_000u64;
+        for i in 0..48u64 {
+            let stalled = i >= 30;
+            let _ = host.plan_frame(t, false, queued, 2 * 1024 * 1024, LinkKind::P2pDirect);
+            host.frame_sent(t, false, frame, 0, LinkKind::P2pDirect);
+            queued += frame;
+            if !stalled {
+                queued = queued.saturating_sub(frame);
+            }
+            t += step;
+        }
+        assert!(host.queue_stalled(t), "600 ms senza uscite dalla coda");
+        assert!(!host.on_queue_drain_cause(t, true, host.queue_stalled(t)));
+        // un secondo svuotamento ravvicinato per blocco: ancora nessun taglio
+        assert!(!host.on_queue_drain_cause(t + 3_000_000, true, true));
+        assert_eq!(host.target_bitrate_bps(), start);
+
+        // poca banda: esce il 60% di quello che entra, la coda cresce senza mai fermarsi
+        let (mut host, _c) = opened();
+        let mut queued = 0usize;
+        let mut t = 10_000_000u64;
+        let mut key = false;
+        for _ in 0..600u64 {
+            let plan = host.plan_frame(t, key, queued, 2 * 1024 * 1024, LinkKind::P2pDirect);
+            if !plan.skip {
+                host.frame_sent(t, key, frame, 0, LinkKind::P2pDirect);
+                queued += frame;
+            }
+            key = host.wants_keyframe(t);
+            queued = queued.saturating_sub(frame * 3 / 5);
+            t += step;
+            assert!(!host.queue_stalled(t), "la coda esce, solo più piano");
+        }
+        // gli svuotamenti fatti da `plan_frame` intanto hanno tagliato (il primo isolato no, i successivi sì)
+        assert!(host.queue_drains() >= 2, "svuotamenti {}", host.queue_drains());
+        assert!(host.target_bitrate_bps() < start);
     }
 
     /// Nei primi secondi della sessione e dopo il ritorno dal background gli svuotamenti non tagliano il bitrate.

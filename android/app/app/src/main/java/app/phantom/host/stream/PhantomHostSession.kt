@@ -724,6 +724,7 @@ class PhantomHostSession(
                     var loggedCongestion = 0uL
                     var loggedSkipped = 0L
                     var loggedDrains = 0L
+                    var loggedStallDrains = 0L
                     var loggedTooLarge = 0L
                     var loggedFecGroup = -1
                     while (running.get() && clientActive.get() && !conn.isClosed() && !phantomHost.isClosed()) {
@@ -925,6 +926,11 @@ class PhantomHostSession(
                             }
                             val skipped = framesSkipped.get()
                             val drained = drains.get()
+                            val stallDrained = try {
+                                phantomHost.stallDrains().toLong()
+                            } catch (_: Throwable) {
+                                loggedStallDrains
+                            }
                             val large = tooLarge.get()
                             // Anche gli svuotamenti senza pacchetti scartati vanno nel log: in P2P la qualità crollava
                             // (migliaia di frame saltati) senza che comparisse una sola riga.
@@ -935,8 +941,10 @@ class PhantomHostSession(
                                     -1L
                                 }
                                 val largeText = if (large != loggedTooLarge) " (di cui troppo grandi ${large - loggedTooLarge})" else ""
+                                // svuotamenti per blocco della rete (coda ferma): dalla 1.6.1 non abbassano il bitrate
+                                val stallText = if (stallDrained != loggedStallDrains) " (${stallDrained - loggedStallDrains} per blocco della rete)" else ""
                                 onLog(
-                                    "Rete in affanno (ultimi 5 s): ${drained - loggedDrains} svuotamenti, ${skipped - loggedSkipped} frame saltati, " +
+                                    "Rete in affanno (ultimi 5 s): ${drained - loggedDrains} svuotamenti$stallText, ${skipped - loggedSkipped} frame saltati, " +
                                         "${overflows - loggedOverflows} pacchetti scartati per coda piena, " +
                                         "${errors - loggedErrors} invii falliti$largeText · coda $queuedKb KB · " +
                                         "bitrate ${"%.1f".format(java.util.Locale.ROOT, appliedBitrate / 1_000_000.0)} Mbps$quic",
@@ -946,6 +954,7 @@ class PhantomHostSession(
                             }
                             loggedSkipped = skipped
                             loggedDrains = drained
+                            loggedStallDrains = stallDrained
                             loggedTooLarge = large
                         }
                         Thread.sleep(25)

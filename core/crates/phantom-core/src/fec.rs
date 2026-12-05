@@ -8,7 +8,9 @@
 //! Le perdite da congestione non si curano con più parità (aggiunge byte a un collegamento già pieno): il gruppo si
 //! stringe solo quando il client misura una coda bassa (le perdite sono della radio, non del carico) e torna largo
 //! quando il controllo del bitrate vede congestione per due statistiche di fila. Con una sola, su 5G il gruppo
-//! cambiava ogni pochi secondi (test del 25/11): il jitter fa scambiare per coda una singola finestra.
+//! cambiava ogni pochi secondi (test del 25/11): il jitter fa scambiare per coda una singola finestra. Anche così nei
+//! test del 30/11–02/12 il gruppo passava da 10 a 3 o 5 e tornava a 10 dopo 1–2 s, di continuo, in LAN e in P2P: dalla
+//! 1.6.1 dopo ogni cambio il gruppo non torna indietro prima di [`MIN_HOLD_US`].
 
 /// Frazione di frame danneggiati (persi o recuperati dalla parità) da cui si passa al gruppo da 5.
 pub const MEDIUM_IMPAIRED: f64 = 0.03;
@@ -22,6 +24,9 @@ pub const HIGH_GROUP: u16 = 3;
 pub const RELAX_AFTER_US: u64 = 10_000_000;
 /// Frame minimi in una finestra per giudicarla (con meno si aspetta la statistica successiva).
 pub const MIN_FRAMES: u32 = 20;
+/// Dopo un cambio del gruppo, quello nella direzione opposta non arriva prima di questo tempo (µs). Nella stessa
+/// direzione sì: perdite che crescono stringono da 5 a 3 subito.
+pub const MIN_HOLD_US: u64 = 8_000_000;
 
 /// Stato della rete secondo il controllo del bitrate, per quel che serve alla parità.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,12 +48,14 @@ pub struct AdaptiveFec {
     calm_since_us: Option<u64>,
     /// L'ultima statistica era [`Load::Loaded`].
     loaded_before: bool,
+    /// Ultimo cambio del gruppo: istante e se ha stretto (`true`) o allargato.
+    changed_at_us: Option<(u64, bool)>,
 }
 
 impl AdaptiveFec {
     /// `base` è il gruppo con la rete pulita (0 = parità spenta: resta spenta).
     pub fn new(base: u16) -> Self {
-        AdaptiveFec { base, current: base, prev: None, calm_since_us: None, loaded_before: false }
+        AdaptiveFec { base, current: base, prev: None, calm_since_us: None, loaded_before: false, changed_at_us: None }
     }
 
     /// Gruppo attuale.
@@ -58,18 +65,25 @@ impl AdaptiveFec {
 
     /// Statistiche cumulative del client (frame consegnati, persi, recuperati dalla parità) e stato della rete. Il
     /// gruppo si stringe solo con [`Load::Clear`] e torna alla base con due [`Load::Loaded`] di fila. Restituisce il
-    /// nuovo gruppo se cambia.
+    /// nuovo gruppo se cambia. Dopo un cambio non si torna indietro prima di [`MIN_HOLD_US`].
     pub fn on_stats(&mut self, now_us: u64, ok: u32, lost: u32, fec: u32, load: Load) -> Option<u16> {
         if self.base == 0 {
             return None;
         }
         let loaded_twice = load == Load::Loaded && self.loaded_before;
         self.loaded_before = load == Load::Loaded;
-        if loaded_twice && self.current != self.base {
+        // dopo un cambio, per un po' niente cambi nella direzione opposta
+        let recent = |tightened: bool| {
+            self.changed_at_us.is_some_and(|(t, dir)| dir == tightened && now_us.saturating_sub(t) < MIN_HOLD_US)
+        };
+        let hold_relax = recent(true);
+        let hold_tighten = recent(false);
+        if loaded_twice && self.current != self.base && !hold_relax {
             // la parità in più pesa su un collegamento già pieno: via subito
             self.current = self.base;
             self.calm_since_us = None;
             self.prev = Some((ok, lost, fec));
+            self.changed_at_us = Some((now_us, false));
             return Some(self.base);
         }
         let Some((p_ok, p_lost, p_fec)) = self.prev else {
@@ -95,19 +109,21 @@ impl AdaptiveFec {
         };
         if wanted < self.current {
             self.calm_since_us = None;
-            if load != Load::Clear {
+            if load != Load::Clear || hold_tighten {
                 return None;
             }
             self.current = wanted;
+            self.changed_at_us = Some((now_us, true));
             return Some(wanted);
         }
         if wanted > self.current {
             let since = *self.calm_since_us.get_or_insert(now_us);
-            if now_us.saturating_sub(since) >= RELAX_AFTER_US {
+            if now_us.saturating_sub(since) >= RELAX_AFTER_US && !hold_relax {
                 // un gradino alla volta: da 3 a 5, poi da 5 alla base
                 self.current =
                     if self.current < MEDIUM_GROUP.min(self.base) { MEDIUM_GROUP.min(self.base) } else { wanted };
                 self.calm_since_us = None;
+                self.changed_at_us = Some((now_us, false));
                 return Some(self.current);
             }
             return None;
@@ -163,10 +179,12 @@ mod tests {
         assert_eq!(feed(&mut f, &mut c, 4, 12, Load::Loaded), None, "una statistica congestionata sola non basta");
         assert_eq!(feed(&mut f, &mut c, 5, 12, Load::Clear), None);
         assert_eq!(feed(&mut f, &mut c, 6, 12, Load::Loaded), None);
-        assert_eq!(feed(&mut f, &mut c, 7, 12, Load::Loaded), Some(10), "due di fila: si torna larghi");
+        assert_eq!(feed(&mut f, &mut c, 7, 12, Load::Loaded), None, "appena stretto: non si torna subito indietro");
+        assert_eq!(feed(&mut f, &mut c, 11, 12, Load::Loaded), Some(10), "due di fila, 8 s dopo: si torna larghi");
+        assert_eq!(feed(&mut f, &mut c, 12, 12, Load::Clear), None, "appena allargato: non si stringe subito");
         // finestre da 10 frame: si giudicano insieme
-        assert_eq!(f.on_stats(8_000_000, c.0 + 9, c.1 + 1, c.2, Load::Clear), None);
-        assert_eq!(f.on_stats(8_100_000, c.0 + 18, c.1 + 2, c.2, Load::Clear), Some(3), "2 persi su 20 = 10%");
+        assert_eq!(f.on_stats(20_000_000, c.0 + 9, c.1 + 1, c.2, Load::Clear), None);
+        assert_eq!(f.on_stats(20_100_000, c.0 + 18, c.1 + 2, c.2, Load::Clear), Some(3), "2 persi su 20 = 10%");
     }
 
     #[test]

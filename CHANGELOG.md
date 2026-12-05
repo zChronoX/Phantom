@@ -2,6 +2,39 @@
 
 Le note di ogni release vengono prese da qui dalla CI (sezione `## [x.y.z]` che corrisponde al tag `vx.y.z`).
 
+## [1.6.1] - 2026-12-04
+
+Correzioni per la rete mobile e per il P2P, guidate dai test del 30/11–02/12. Il banco di prova ora riproduce quei log
+(stesso bitrate di 1,0–1,7 Mbit/s senza le correzioni).
+
+### P2P e 5G
+- **Il trasporto P2P non si strozza più con le perdite del Wi-Fi**: il controllo di congestione della libreria P2P
+  (BBR v3 di iroh) riduce la finestra d'invio quando in un giro si perde più del 2% del traffico. A bitrate basso basta
+  un solo pacchetto perso, e il Wi-Fi del powerline a cui è attaccato il telefono ne perde 4–6 al secondo a qualunque
+  velocità: la finestra scendeva a 5–35 KB (in LAN ~750 KB) e il bitrate restava al minimo. Nei test del 02/12: 1,0
+  Mbit/s fisso per 35 minuti su 5G, 1,7 Mbit/s medi a casa via P2P contro 13,4 in LAN sulla stessa rete. Ora in P2P il
+  trasporto ha un minimo di ritmo e di finestra legato al bitrate che Phantom ha deciso (2 volte tanto, finestra di
+  almeno 32 KB); la congestione vera la gestisce il controllo del bitrate, che abbassa l'obiettivo e con lui il minimo.
+  Sul banco: 5G con perdite da 1,1 a 13,3 Mbit/s, latenza p50 da 960 a 72 ms, frame consegnati da 340 a 2400 su 2700;
+  casa via P2P da 1,4 a 19,8 Mbit/s.
+- **Un blocco della radio non abbassa il bitrate**: quando la coda di invio si riempie, l'host guarda se nei due
+  secondi prima è rimasta ferma (piena e senza uscite per almeno 250 ms: un blocco della rete) o se usciva solo più
+  piano del bitrate (poca banda). Nel primo caso salta i frame come prima ma non abbassa il bitrate. Nel log «Rete in
+  affanno» indica quanti svuotamenti sono stati per un blocco della rete.
+
+### Altro
+- **Parità stabile**: il gruppo di parità passava da 10 a 3 o 5 e tornava a 10 dopo 1–2 s, di continuo. Ora dopo un
+  cambio non si torna indietro prima di 8 s (nella stessa direzione sì: perdite in aumento stringono subito).
+- **Ritorno in LAN tracciato**: in P2P l'iPhone prova ogni 20 s l'indirizzo LAN del telefono, ma i tentativi falliti
+  non lasciavano traccia (il 02/12 a casa si è rimasti in P2P senza sapere perché). Ora il diario dice quale indirizzo
+  prova, perché non risponde (primi tre tentativi, poi uno ogni dieci) o che per quel dispositivo non c'è un indirizzo
+  LAN salvato.
+
+### Sviluppo
+- Banco `e2e_transport`: il mittente modellato reagisce alle perdite come BBR v3 (tetto alla finestra oltre il 2% per
+  giro, risalita dopo 2,5 s), più gli scenari «5G con perdite (02/12)» e «casa via P2P» e il test
+  `lossy_p2p_is_not_strangled_by_the_transport`.
+
 ## [1.6.0] - 2026-11-25
 
 Comprende le correzioni preparate come 1.5.1 (mai pubblicata) e il lavoro sul 5G.

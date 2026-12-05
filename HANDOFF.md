@@ -1,9 +1,47 @@
 # Handoff
 
 Scritto: 2026-11-20; aggiornato il 2026-11-24 con la **v1.5.0** (frammenti che seguono la MTU, stalli assorbiti dalla coda, qualità stabile con backoff delle risalite, parità adattiva, ritorno in LAN, diagnosi in un tocco, HUD compatta, silenzio e video in pausa in background, avvio automatico dell'host, limiti di QP, README). Roadmap completa nel documento di progetto «claude/PHANTOM-HANDOFF-ROADMAP.md».
-Branch: main - base `f13f2a3` (v1.5.0, commit e tag dell'utente) + v1.6.0 consegnata come diff (comprende la 1.5.1 mai pubblicata; vedi «Uncommitted changes»). I commit li fa l'utente: si consegna un `.diff` e un messaggio di commit, niente `format-patch`.
+Branch: main - base `8308b77` (v1.6.0, commit e tag dell'utente) + v1.6.1 consegnata come diff (vedi «Uncommitted changes»). I commit li fa l'utente: si consegna un `.diff` e un messaggio di commit, niente `format-patch`.
 Cartella sul PC: `C:\Users\Giovanni\Documents\Progetti personali\Phantom\Phantom` (spostata dall'utente).
 Archivio locale: `archive/f0-avsamplebuffer` - commit 04361a0
+
+## Esito dei test 1.6.0 (30/11–02/12) e risposta della 1.6.1 (04/12)
+
+Quattro diagnosi (30/11 LAN, 02/12 pomeriggio 5G, 02/12 sera 5G e poi casa via P2P, più una del 25/11 con la 1.5.0).
+Le diagnosi non sono cumulative: diario dell'iPhone della sessione + coda del log del Redmi (buffer circolare).
+- OK: ritorno dal background sempre con encoder nuovo, niente 0 fps; LAN 864×1920 per 4 h 23 min senza cambi,
+  12–15 Mbit/s, latenza 79 ms (p95 99), codifica 56 ms (era 232; `vendor.qti-ext-enc-low-latency.enable` era già
+  attivo, quindi è probabilmente il limite dell'encoder a quella risoluzione).
+- LTR supportato da `c2.qti.hevc.encoder` (`vendor.qti-ext-enc-ltr-count.num-ltr-frames`, `ltr.mark-frame`,
+  `ltr.use-frame`, `caps-ltr.max-count`): P1.3 è fattibile.
+- 5G (02/12 pomeriggio): bitrate fermo a 1,0 Mbit/s per 35 minuti, latenza 322 ms, 304 keyframe; a casa via P2P
+  (02/12 sera, RTT 11–17 ms): 1,7 Mbit/s medi contro 13,4 in LAN sulla stessa rete, finestra 5–35 KB contro ~750 KB.
+- Causa principale trovata nel sorgente di `noq-proto` (`congestion/bbr3/mod.rs`, `LOSS_THRESH = 0.02`): BBR v3 mette
+  un tetto alla finestra quando le perdite di un giro superano il 2% del traffico in volo; a bitrate basso un solo
+  pacchetto perso basta, e il Wi-Fi del powerline (Redmi, sempre sul percorso) perde 4–6 pacchetti al secondo. Il BBR
+  di quinn (LAN) non reagisce così. Il banco della 1.6.0 non lo modellava e prevedeva ~16 Mbit/s su 5G.
+- Il ritorno in LAN la sera non è scattato; i tentativi non lasciavano traccia, motivo ignoto.
+
+Risposta della 1.6.1:
+- `send_frame_via` (FFI): in P2P minimo permanente del trasporto (`set_ramp_floor` a ogni frame, ritmo 2 × obiettivo,
+  durata 2 s); `RampFloor::set` ha una finestra minima di 32 KB (`MIN_FLOOR_WINDOW`). In LAN resta il minimo temporaneo
+  al ritorno dal background.
+- `Host::queue_stalled` / `Host::on_queue_drain_cause`: campioni della coda a ogni frame (`plan_frame`), coda ferma per
+  ≥ 250 ms negli ultimi 2 s = blocco del collegamento → in P2P lo svuotamento non taglia il bitrate;
+  `Host::stall_drains` e nel log Android «(N per blocco della rete)». Sul banco non cambia i numeri (con il minimo gli
+  svuotamenti sono pochi), ma evita i tagli quando i blocchi sono fitti.
+- `fec.rs`: `MIN_HOLD_US` = 8 s prima di un cambio nella direzione opposta.
+- `RemoteSession.swift`: diario del ritorno in LAN (indirizzo provato, errori, indirizzo mancante).
+- Banco: `ModelSender` con `SenderConfig::loss_thresh` (Some(0.02) in P2P), scenari `cellular_lossy` e `home_p2p`,
+  test `lossy_p2p_is_not_strangled_by_the_transport`. Senza minimo il banco riproduce i log (1,1 e 1,4 Mbit/s); con
+  il minimo 13,3 e 19,8 Mbit/s, latenza p50 su 5G con perdite da 960 a 72 ms.
+- Provato e scartato sul banco: coda P2P più lunga (800–1200 ms) e buffer P2P da 2 MiB: su 5G con perdite peggiora
+  (fermo 31 s su 90 invece di 22, latenza p50 216 ms). Scartata anche la pausa dell'encoder al posto dello
+  svuotamento: con l'input da Surface non è chiaro se alla ripresa l'encoder ha l'ultima immagine (rischio di schermo
+  vecchio finché non cambia qualcosa), senza un guadagno misurabile sul banco.
+- Tocchi: viaggiano come stato completo a 240 Hz e l'host li applica uno per uno nell'ordine di arrivo, senza scartare
+  quelli vecchi: una perdita isolata non perde un tocco. Su 5G «tocchi persi» = tocchi arrivati in ritardo durante i
+  blocchi e con il video in ritardo di 300 ms; nessuna modifica.
 
 ## v1.6.0: banco con il trasporto modellato e correzioni del 5G (25/11 sera)
 
@@ -346,6 +384,11 @@ Atteso: cinque blocchi, ognuno con «Tutti i test superati» (l'ultimo è
 «sessione (apertura e chiusura)»).
 
 ## Uncommitted changes
+
+**v1.6.1** (base: v1.6.0 = commit `8308b77`). Consegnata come `phantom-v1.6.1.diff` + messaggio di commit, preparata
+dal clone del container con il PC spento. Verificato nel container: fmt, clippy `-D warnings`,
+`cargo test --workspace --release` (core 66, e2e_netsim 10, e2e_transport 5, video 14, netsim 18, FFI 17), `cargo doc
+-D warnings`, `kotlinc` di `main` + test, 34 test JVM, Swift senza errori di sintassi (tree-sitter).
 
 **v1.6.0** (base: v1.5.0 = commit `f13f2a3`; comprende la 1.5.1 mai pubblicata). Consegnata come `phantom-v1.6.0.diff`
 + messaggio di commit. Verificato nel container: fmt, clippy `-D warnings`, `cargo test --workspace --release`

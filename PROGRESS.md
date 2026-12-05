@@ -1,11 +1,15 @@
 # Stato del lavoro
 
-Ultimo aggiornamento: 2026-11-25. Branch `main`, base `f13f2a3` (v1.5.0) più la v1.6.0 (diff consegnato).
+Ultimo aggiornamento: 2026-12-04. Branch `main`, base `8308b77` (v1.6.0) più la v1.6.1 (diff consegnato).
 Roadmap fino alla 2.0.0: documento di progetto «claude/PHANTOM-HANDOFF-ROADMAP.md».
 Regole di lavoro in `AGENTS.md`; ripresa in `HANDOFF.md`.
 
 ## Ultime release
 
+- **v1.6.1** (2026-12-04): il trasporto P2P non si strozza più con le perdite casuali del Wi-Fi (minimo legato al
+  bitrate deciso da Phantom: nei test del 02/12 il bitrate restava a 1–1,7 Mbit/s su 5G e a casa via P2P), i blocchi
+  della radio non abbassano il bitrate, parità che non oscilla più, diario del ritorno in LAN. Il banco riproduce ora
+  i log reali (BBR v3 che reagisce alle perdite).
 - **v1.6.0** (2026-11-25, comprende la 1.5.1 mai pubblicata): niente più 0 fps al ritorno dal background (risveglio
   del telefono, encoder nuovo e minimo temporaneo del controllo di congestione), fine delle ritrasmissioni inutili e
   delle scadenze durante i blocchi della radio, tetto agli fps in ingresso all'encoder (fine dei 240 ms di ritardo a

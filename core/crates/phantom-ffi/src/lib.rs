@@ -620,6 +620,13 @@ pub struct ClientCounters {
     pub clock_offset_us: Option<i64>,
 }
 
+/// Minimo del trasporto in P2P: ritmo d'invio di almeno 2 × il bitrate obiettivo (i keyframe partono in fretta) e
+/// finestra conseguente ([`QuicConnection::set_ramp_floor`]).
+const P2P_FLOOR_RATE_NUM: u64 = 2;
+const P2P_FLOOR_RATE_DEN: u64 = 1;
+/// Durata del minimo del P2P a ogni rinnovo: se l'host smette di mandare frame (pausa, sessione chiusa) scade da solo.
+const P2P_FLOOR_HOLD: Duration = Duration::from_secs(2);
+
 struct HostInner {
     host: Host,
     next_frame_id: u32,
@@ -731,7 +738,16 @@ impl PhantomHost {
             // ritorno dal background: il trasporto ha dimenticato la banda (in pausa passava solo l'audio). Per i secondi
             // della ripresa gli si dà un minimo di ritmo e finestra pari al bitrate di prima (più un margine): senza, il
             // primo frame arrivava dopo ~5 s (banco `e2e_transport`, «0 fps» dei test del 25/11)
-            if let Some(start) = g.host.resume_ramp(capture_ts_us) {
+            if link != LinkKind::Lan {
+                // P2P: minimo permanente legato al bitrate deciso da Phantom. BBR v3 di `noq` riduce la finestra quando
+                // le perdite di un giro superano il 2% del traffico in volo: a bitrate basso basta un pacchetto perso
+                // dal Wi-Fi (il powerline ne perde 4–6 al secondo a qualunque velocità) e la finestra scendeva a 5–35 KB,
+                // con il video fermo anche per decine di secondi (test del 02/12: 1,7 Mbit/s in P2P contro 13,4 in LAN
+                // sulla stessa rete). La congestione vera la gestisce già il controllo del bitrate, che abbassa
+                // l'obiettivo e con lui il minimo. Si rinnova a ogni frame e scade da solo se i frame smettono.
+                let rate = g.host.target_bitrate_bps().saturating_mul(P2P_FLOOR_RATE_NUM) / P2P_FLOOR_RATE_DEN;
+                connection.set_ramp_floor(rate, P2P_FLOOR_HOLD);
+            } else if let Some(start) = g.host.resume_ramp(capture_ts_us) {
                 if g.floor_for != Some(start) {
                     g.floor_for = Some(start);
                     let rate = g.host.target_bitrate_bps().saturating_mul(5) / 4;
@@ -777,6 +793,12 @@ impl PhantomHost {
     /// Frame saltati finora dallo scarto alla sorgente (coda di invio troppo piena).
     pub fn frames_skipped(&self) -> u64 {
         lock(&self.inner).host.frames_skipped()
+    }
+
+    /// Svuotamenti della coda dovuti a un blocco del collegamento (la coda ferma, non poca banda): non abbassano il
+    /// bitrate. Servono al log per distinguere i blocchi della radio dalla banda che manca.
+    pub fn stall_drains(&self) -> u64 {
+        lock(&self.inner).host.stall_drains()
     }
 
     /// Chiede un keyframe dal lato host (vale la distanza minima tra keyframe): lo si legge poi da

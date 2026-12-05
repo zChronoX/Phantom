@@ -122,6 +122,8 @@ final class RemoteSession: ObservableObject {
     private var nextLanProbeUs: UInt64 = 0
     private var lanProbeInFlight = false
     private var returningToLan = false
+    /// Tentativi falliti di ritorno in LAN in questa connessione P2P (per il diario: i primi e poi uno ogni 10).
+    private var lanProbeFailures = 0
 
     // Finestra metrica lato client (protetta da `sampleLock`)
     private var windowStart = CACurrentMediaTime()
@@ -346,22 +348,37 @@ final class RemoteSession: ObservableObject {
         guard let target = target else { return }
         DispatchQueue.global(qos: .utility).async { [weak self] in
             var reachable = false
-            if let ep = try? QuicClientEndpoint.bind(addr: "0.0.0.0:0"),
-               let link = try? ep.connect(
-                   addr: target.address,
-                   serverName: defaultQuicServerName(),
-                   pinnedCertificateDer: target.cert,
-                   timeoutMs: 1_500
-               ) {
+            var failure = ""
+            do {
+                let ep = try QuicClientEndpoint.bind(addr: "0.0.0.0:0")
+                let link = try ep.connect(
+                    addr: target.address,
+                    serverName: defaultQuicServerName(),
+                    pinnedCertificateDer: target.cert,
+                    timeoutMs: 1_500
+                )
                 reachable = true
                 link.close(code: 0, reason: Data())
+            } catch {
+                failure = String(describing: error)
             }
             guard let self = self else { return }
-            let go: Bool = self.withLock {
+            // prima il tentativo non lasciava traccia: nei test del 02/12 la sera a casa si è rimasti in P2P senza
+            // sapere perché. I primi tre fallimenti e poi uno ogni dieci finiscono nel diario.
+            let (go, failures, nextS): (Bool, Int, UInt64) = self.withLock {
                 self.lanProbeInFlight = false
-                guard reachable, self.generation == gen, !self.stopRequested else { return false }
+                guard self.generation == gen, !self.stopRequested else { return (false, 0, 0) }
+                guard reachable else {
+                    self.lanProbeFailures += 1
+                    return (false, self.lanProbeFailures, self.lanProbeIntervalUs / 1_000_000)
+                }
                 self.returningToLan = true
-                return true
+                return (true, 0, 0)
+            }
+            if !go, failures > 0, failures <= 3 || failures % 10 == 0 {
+                self.logEvent(
+                    "Ritorno in LAN: \(target.address) non risponde (tentativo \(failures), riprovo fra \(nextS) s) · \(failure)"
+                )
             }
             if go {
                 self.logEvent("LAN di nuovo raggiungibile (\(target.address)): passo dal P2P alla LAN")
@@ -711,6 +728,7 @@ final class RemoteSession: ObservableObject {
                     } else {
                         self.lanProbeTarget = nil
                     }
+                    self.lanProbeFailures = 0
                     self.nextLanProbeUs = Self.nowUs() + self.lanProbeIntervalUs
                 }
                 self.returningToLan = false
@@ -723,6 +741,14 @@ final class RemoteSession: ObservableObject {
             }
 
             logEvent("Connesso via \(chosenLabel)")
+            if !chosenIsLan {
+                let probe = withLock { (lanProbeTarget?.address, lanProbeIntervalUs / 1_000_000) }
+                if let address = probe.0 {
+                    logEvent("Ritorno in LAN: provo \(address) ogni \(probe.1) s")
+                } else {
+                    logEvent("Ritorno in LAN non possibile: per questo dispositivo non c'è un indirizzo LAN salvato")
+                }
+            }
             DispatchQueue.main.async {
                 self.statusText = "Apertura sessione (\(chosenLabel))…"
             }

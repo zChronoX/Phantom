@@ -21,17 +21,21 @@ pub struct RampFloor {
     until_ms: AtomicU64,
 }
 
+/// Finestra minima del minimo (byte): con RTT corti e bitrate bassi 2 × ritmo × RTT sarebbe di pochi pacchetti.
+pub const MIN_FLOOR_WINDOW: u64 = 32 * 1024;
+
 fn now_ms() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
 }
 
 impl RampFloor {
-    /// Imposta il minimo: ritmo `rate_bps` (bit/s) e finestra pari a 2 × ritmo × `rtt` (almeno 30 ms), per `duration`.
+    /// Imposta il minimo: ritmo `rate_bps` (bit/s) e finestra pari a 2 × ritmo × `rtt` (almeno 30 ms, e comunque
+    /// almeno `MIN_FLOOR_WINDOW`), per `duration`.
     pub fn set(&self, rate_bps: u64, rtt: Duration, duration: Duration) {
         let rate = rate_bps / 8;
         let rtt_us = (rtt.as_micros() as u64).max(30_000);
-        let window = rate.saturating_mul(rtt_us).saturating_mul(2) / 1_000_000;
+        let window = (rate.saturating_mul(rtt_us).saturating_mul(2) / 1_000_000).max(MIN_FLOOR_WINDOW);
         self.window_bytes.store(window, Ordering::Relaxed);
         self.rate_bytes_per_s.store(rate, Ordering::Relaxed);
         self.until_ms.store(now_ms() + duration.as_millis() as u64, Ordering::Relaxed);

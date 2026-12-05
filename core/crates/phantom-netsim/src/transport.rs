@@ -14,7 +14,11 @@
 //! - ritmo d'invio = guadagno × stima (avvio rapido all'inizio, poi un ciclo di sonda 1,25 / 0,9 / 1);
 //! - finestra = 2 × stima × RTT minimo, mai sotto 4 pacchetti;
 //! - perdita dichiarata quando la conferma non arriva entro un tempo legato al RTT; nessuna ritrasmissione
-//!   (i datagrammi QUIC non si ritrasmettono).
+//!   (i datagrammi QUIC non si ritrasmettono);
+//! - in P2P, come BBR v3 di `noq` ([`SenderConfig::loss_thresh`]): un giro con perdite oltre il 2% di quanto è stato
+//!   consegnato o perso mette un tetto alla finestra (quanto è stato consegnato in quel giro), che risale piano solo
+//!   dopo qualche secondo senza giri così. Con le perdite casuali del Wi-Fi e un bitrate basso basta un pacchetto per
+//!   giro: è la finestra di 5–35 KB vista in P2P nei test del 02/12 (in LAN, con il BBR di quinn, ~750 KB).
 //!
 //! Le conferme le recapita chi usa il modello (con [`ModelSender::on_ack`]), di solito all'arrivo del pacchetto più il
 //! ritardo del verso di ritorno.
@@ -34,6 +38,9 @@ pub struct SenderConfig {
     pub bw_window_us: u64,
     /// RTT ipotizzato prima della prima misura (µs).
     pub initial_rtt_us: u64,
+    /// Soglia di perdite per giro oltre la quale la finestra riceve un tetto (`None`: le perdite non contano, come il
+    /// BBR di quinn in LAN).
+    pub loss_thresh: Option<f64>,
 }
 
 impl SenderConfig {
@@ -45,12 +52,13 @@ impl SenderConfig {
             min_cwnd: 4 * 1200,
             bw_window_us: 5_000_000,
             initial_rtt_us: 100_000,
+            loss_thresh: Some(0.02),
         }
     }
 
-    /// Come la connessione LAN dell'app (coda da 2 MiB).
+    /// Come la connessione LAN dell'app (coda da 2 MiB, BBR di quinn che non reagisce alle perdite).
     pub fn lan() -> Self {
-        SenderConfig { queue_capacity: 2 * 1024 * 1024, ..Self::p2p() }
+        SenderConfig { queue_capacity: 2 * 1024 * 1024, loss_thresh: None, ..Self::p2p() }
     }
 }
 
@@ -110,6 +118,15 @@ pub struct ModelSender {
     app_limited_until: u64,
     /// Minimo temporaneo impostato dall'app (come `RampFloor` nell'app): ritmo in bit/s e scadenza.
     floor: Option<(u64, u64)>,
+    /// Giro in corso per il controllo delle perdite: inizio, byte confermati e byte persi.
+    round_start_us: u64,
+    round_acked: usize,
+    round_lost: usize,
+    /// Tetto della finestra messo dalle perdite (come `inflight_hi` di BBR v3), ultimo giro con troppe perdite e passo
+    /// della risalita.
+    loss_cap: Option<usize>,
+    last_loss_round_us: u64,
+    probe_up: u32,
     stats: SenderStats,
 }
 
@@ -136,6 +153,12 @@ impl ModelSender {
             cycle_start_us: 0,
             app_limited_until: 0,
             floor: None,
+            round_start_us: 0,
+            round_acked: 0,
+            round_lost: 0,
+            loss_cap: None,
+            last_loss_round_us: 0,
+            probe_up: 0,
             stats: SenderStats::default(),
         }
     }
@@ -176,7 +199,34 @@ impl ModelSender {
 
     fn floor_window(&self, now_us: u64) -> usize {
         let rtt = self.min_rtt_us.unwrap_or(self.cfg.initial_rtt_us).max(30_000);
-        self.floor_at(now_us).map_or(0, |rate| (rate / 8 * rtt * 2 / 1_000_000) as usize)
+        // come `RampFloor::set` nell'app: 2 × ritmo × RTT, almeno 32 KB
+        self.floor_at(now_us).map_or(0, |rate| ((rate / 8 * rtt * 2 / 1_000_000) as usize).max(32 * 1024))
+    }
+
+    /// Fine di un giro: con troppe perdite la finestra riceve un tetto; dopo 2,5 s senza giri così il tetto risale
+    /// (1, 2, 4… pacchetti a giro) finché non serve più.
+    fn end_round(&mut self, now_us: u64) {
+        let rtt = self.srtt_us.unwrap_or(self.cfg.initial_rtt_us).max(1);
+        if now_us.saturating_sub(self.round_start_us) < rtt {
+            return;
+        }
+        if let Some(th) = self.cfg.loss_thresh {
+            let total = self.round_acked + self.round_lost;
+            if self.round_lost > 0 && self.round_lost as f64 > th * total as f64 {
+                self.loss_cap = Some(self.round_acked.max(self.cfg.min_cwnd));
+                self.last_loss_round_us = now_us;
+                self.probe_up = 0;
+            } else if let Some(cap) = self.loss_cap {
+                if now_us.saturating_sub(self.last_loss_round_us) >= 2_500_000 {
+                    let next = cap + (1200usize << self.probe_up.min(8));
+                    self.probe_up += 1;
+                    self.loss_cap = (next < self.cwnd()).then_some(next);
+                }
+            }
+        }
+        self.round_start_us = now_us;
+        self.round_acked = 0;
+        self.round_lost = 0;
     }
 
     /// Finestra di congestione attuale (byte).
@@ -191,6 +241,11 @@ impl ModelSender {
                 bdp.max(floor)
             }
         }
+    }
+
+    /// Finestra effettiva adesso (byte): quella di BBR con il tetto delle perdite e il minimo dell'app.
+    pub fn window(&self, now_us: u64) -> usize {
+        self.cwnd().min(self.loss_cap.unwrap_or(usize::MAX)).max(self.floor_window(now_us))
     }
 
     /// Stima della banda (bit/s), se c'è almeno un campione nella finestra.
@@ -244,8 +299,9 @@ impl ModelSender {
         if now_us.saturating_sub(self.cycle_start_us) >= 2_500_000 {
             self.cycle_start_us = now_us;
         }
+        self.end_round(now_us);
         let mut out = Vec::new();
-        let cwnd = self.cwnd().max(self.floor_window(now_us));
+        let cwnd = self.cwnd().min(self.loss_cap.unwrap_or(usize::MAX)).max(self.floor_window(now_us));
         while let Some(front) = self.queue.front() {
             let size = front.len();
             if self.inflight_bytes + size > cwnd || now_us < self.next_send_us {
@@ -284,6 +340,7 @@ impl ModelSender {
         let Some(p) = self.in_flight.remove(&id) else { return };
         self.inflight_bytes -= p.size;
         self.stats.acked += 1;
+        self.round_acked += p.size;
         self.delivered += p.size as u64;
         self.delivered_time = now_us;
         let rtt = now_us.saturating_sub(p.sent_at).max(1);
@@ -342,6 +399,7 @@ impl ModelSender {
         for id in lost {
             if let Some(p) = self.in_flight.remove(&id) {
                 self.inflight_bytes -= p.size;
+                self.round_lost += p.size;
                 self.stats.lost += 1;
             }
         }

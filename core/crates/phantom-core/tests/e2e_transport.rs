@@ -35,6 +35,8 @@ struct Scenario {
     pauses: Vec<(u64, u64)>,
     /// Minimo temporaneo del trasporto al ritorno dal background.
     use_floor: bool,
+    /// In P2P, minimo permanente del trasporto legato al bitrate obiettivo (dalla 1.6.1, come `send_frame_via`).
+    p2p_floor: bool,
 }
 
 /// Numeri di una prova.
@@ -142,8 +144,12 @@ fn run(sc: &Scenario, seed: u64) -> Outcome {
             }
             next_audio += 21_333;
         }
-        // ritorno dal background: minimo temporaneo del trasporto, come `send_frame_via` nell'app
-        if let Some(start) = host.resume_ramp(t) {
+        // minimo del trasporto, come `send_frame_via` nell'app: in P2P permanente, in LAN solo al ritorno dal background
+        if sc.p2p_floor && sc.kind != LinkKind::Lan {
+            if !host.video_paused(t) {
+                sender.set_floor(host.target_bitrate_bps() * 2, t + 2_000_000);
+            }
+        } else if let Some(start) = host.resume_ramp(t) {
             if sc.use_floor && floor_for != Some(start) {
                 floor_for = Some(start);
                 sender.set_floor(host.target_bitrate_bps() * 5 / 4, start + phantom_core::RAMP_GRACE_US);
@@ -229,7 +235,7 @@ fn run(sc: &Scenario, seed: u64) -> Outcome {
                 t / 1_000_000,
                 host.target_bitrate_bps() as f64 / 1e6,
                 sender.bw_estimate_bps().unwrap_or(0) as f64 / 1e6,
-                sender.cwnd(),
+                sender.window(t),
                 sender.queued_bytes(),
                 host.queue_drains(),
                 host.frames_skipped(),
@@ -355,6 +361,7 @@ fn cellular(seconds: u64) -> Scenario {
         max_bps: 20_000_000,
         pauses: Vec::new(),
         use_floor: true,
+        p2p_floor: true,
     }
 }
 
@@ -391,6 +398,7 @@ fn slow_relay(seconds: u64) -> Scenario {
         max_bps: 20_000_000,
         pauses: Vec::new(),
         use_floor: true,
+        p2p_floor: true,
     }
 }
 
@@ -418,6 +426,7 @@ fn home_wifi(seconds: u64) -> Scenario {
         max_bps: 15_000_000,
         pauses: Vec::new(),
         use_floor: true,
+        p2p_floor: true,
     }
 }
 
@@ -444,16 +453,88 @@ fn congested_lan(seconds: u64) -> Scenario {
         max_bps: 32_000_000,
         pauses: Vec::new(),
         use_floor: true,
+        p2p_floor: true,
+    }
+}
+
+/// 5G come nei test del 02/12 (bitrate fermo a 1 Mbit/s per 35 minuti con la 1.6.0): RTT ~70 ms con jitter, perdite
+/// casuali dell'1% (il Wi-Fi del powerline a cui è attaccato il Redmi è anche su questo percorso), blocchi della radio
+/// da 700 ms ogni 5 s, 30 fps.
+fn cellular_lossy(seconds: u64) -> Scenario {
+    let link = LinkConfig {
+        base_delay_us: 33_000,
+        jitter_us: 15_000,
+        loss: 0.01,
+        bandwidth_bps: Some(25_000_000),
+        queue_bytes: 1024 * 1024,
+        ..LinkConfig::ideal()
+    };
+    let back = LinkConfig { base_delay_us: 33_000, jitter_us: 6_000, ..LinkConfig::ideal() };
+    Scenario {
+        name: "5G con perdite (02/12)",
+        events: stalls(&link, 5_000_000, 5_000_000, 700_000, seconds * 1_000_000),
+        link,
+        back,
+        kind: LinkKind::P2pDirect,
+        fps: 30,
+        seconds,
+        start_bps: 6_000_000,
+        min_bps: 1_000_000,
+        max_bps: 20_000_000,
+        pauses: Vec::new(),
+        use_floor: true,
+        p2p_floor: true,
+    }
+}
+
+/// A casa ma in P2P (test del 02/12 sera: RTT 11–17 ms, 1,7 Mbit/s medi contro 13,4 in LAN): Wi-Fi del powerline con
+/// l'1,5% di perdite casuali e blocchi da 300 ms ogni 8 s.
+fn home_p2p(seconds: u64) -> Scenario {
+    let link = LinkConfig {
+        base_delay_us: 7_000,
+        jitter_us: 3_000,
+        loss: 0.015,
+        bandwidth_bps: Some(40_000_000),
+        queue_bytes: 512 * 1024,
+        ..LinkConfig::ideal()
+    };
+    let back = LinkConfig { base_delay_us: 7_000, jitter_us: 2_000, ..LinkConfig::ideal() };
+    Scenario {
+        name: "casa via P2P",
+        events: stalls(&link, 8_000_000, 8_000_000, 300_000, seconds * 1_000_000),
+        link,
+        back,
+        kind: LinkKind::P2pDirect,
+        fps: 30,
+        seconds,
+        start_bps: 6_000_000,
+        min_bps: 1_000_000,
+        max_bps: 20_000_000,
+        pauses: Vec::new(),
+        use_floor: true,
+        p2p_floor: true,
     }
 }
 
 #[test]
 #[ignore]
 fn transport_report() {
-    for sc in [cellular(90), cellular_with_pauses(100), slow_relay(60), home_wifi(60), congested_lan(40)] {
+    for sc in [
+        cellular(90),
+        cellular_with_pauses(100),
+        cellular_lossy(90),
+        home_p2p(60),
+        slow_relay(60),
+        home_wifi(60),
+        congested_lan(40),
+    ] {
         report(sc.name, &average(&sc, 1..4));
     }
-    let sc = Scenario { use_floor: false, ..cellular_with_pauses(100) };
+    for sc in [cellular_lossy(90), home_p2p(60)] {
+        let name = format!("{}, senza minimo P2P", sc.name);
+        report(&name, &average(&Scenario { p2p_floor: false, ..sc }, 1..4));
+    }
+    let sc = Scenario { use_floor: false, p2p_floor: false, ..cellular_with_pauses(100) };
     report("5G con background, senza minimo", &average(&sc, 1..4));
 }
 
@@ -463,6 +544,8 @@ fn transport_timeline() {
     let sc = match std::env::var("PHANTOM_SCENARIO").as_deref() {
         Ok("relay") => slow_relay(30),
         Ok("5g") => cellular(40),
+        Ok("5g-perdite") => cellular_lossy(40),
+        Ok("casa-p2p") => home_p2p(40),
         _ => cellular_with_pauses(60),
     };
     report(sc.name, &run(&sc, 1));
@@ -473,7 +556,7 @@ fn transport_timeline() {
 #[test]
 fn resume_on_cellular_shows_video_within_a_second() {
     let with = average(&cellular_with_pauses(100), 1..3);
-    let without = average(&Scenario { use_floor: false, ..cellular_with_pauses(100) }, 1..3);
+    let without = average(&Scenario { use_floor: false, p2p_floor: false, ..cellular_with_pauses(100) }, 1..3);
     report("con minimo", &with);
     report("senza minimo", &without);
     assert!(with.resume_recovery_s < 1.0, "primo frame dopo {:.2} s", with.resume_recovery_s);
@@ -513,4 +596,20 @@ fn lan_stays_at_the_top_or_settles_below_capacity() {
     let narrow = average(&congested_lan(30), 1..3);
     report("LAN stretta", &narrow);
     assert!((6_000_000.0..11_000_000.0).contains(&narrow.avg_target_bps), "bitrate {:.1}", narrow.avg_target_bps / 1e6);
+}
+
+/// P2P con le perdite casuali del Wi-Fi (test del 02/12): senza il minimo permanente il controllo del trasporto
+/// strozza la finestra e il bitrate resta al minimo come nei log (1,0–1,7 Mbit/s); con il minimo sale.
+#[test]
+fn lossy_p2p_is_not_strangled_by_the_transport() {
+    for sc in [home_p2p(40), cellular_lossy(60)] {
+        let with = average(&sc, 1..3);
+        let without = average(&Scenario { p2p_floor: false, ..sc.clone() }, 1..3);
+        report(&format!("{} con minimo", sc.name), &with);
+        report(&format!("{} senza minimo", sc.name), &without);
+        assert!(without.avg_target_bps < 3_000_000.0, "il banco riproduce i log: {:.1}", without.avg_target_bps / 1e6);
+        assert!(with.avg_target_bps >= 8_000_000.0, "bitrate {:.1}", with.avg_target_bps / 1e6);
+        assert!(with.frames_delivered > without.frames_delivered);
+        assert!(with.latency_p50_ms < without.latency_p50_ms);
+    }
 }
