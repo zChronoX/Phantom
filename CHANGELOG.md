@@ -2,6 +2,52 @@
 
 Le note di ogni release vengono prese da qui dalla CI (sezione `## [x.y.z]` che corrisponde al tag `vx.y.z`).
 
+## [1.6.2] - 2026-12-07
+
+Correzioni guidate dai test della 1.6.1 (05–07/12). Sul 5G la 1.6.1 aveva tolto le perdite e allargato la finestra
+del trasporto (mediana 67–121 KB contro 5–35), ma il bitrate restava a 1,0–1,7 Mbit/s con 9–12 svuotamenti al minuto,
+come con la 1.6.0. La causa era nel controllo del bitrate, non nella rete: il banco di prova ora la riproduce.
+
+### 5G e P2P
+- **Il bitrate non resta più al minimo sul 5G**: il controllo scendeva ogni volta che la coda stimata dai ping superava
+  60 ms, portando il bitrate a poco meno della velocità di consegna degli ultimi 200 ms. Sul 5G il RTT oscilla di
+  decine di ms anche a collegamento scarico (l'HUD mostrava una «coda» di 12–29 ms a 1 Mbit/s) e la radio si blocca
+  per qualche centinaio di ms; e con lo schermo fermo l'encoder non produce frame, quindi la velocità di consegna era
+  quasi zero. Ogni falso allarme portava il bitrate al minimo, e per risalire serviva una coda sotto 8 ms, che sul 5G
+  non c'è quasi mai. Ora l'host confronta quanto ha spedito con quanto il client ha ricevuto (su 1,5 s): in P2P diretto
+  la coda alta abbassa il bitrate solo se il collegamento non consegna quanto si spedisce o se resta alta per 600 ms;
+  a schermo fermo e durante un blocco della radio si aspetta senza tagliare; la discesa va alla velocità di consegna
+  della finestra lunga; con la consegna al passo si sale anche con una coda moderata (fino a 35 ms). In LAN e via relay
+  la coda alta resta congestione come prima, salvo schermo fermo e blocchi. Sul banco, 5G come nei test della 1.6.1:
+  bitrate medio da 1,6 a 11,5 Mbit/s, sopra la soglia dei 720p dal 5% al 67% del tempo; Wi-Fi di casa con un contenuto
+  da telefono da 7,3 a 13,1 Mbit/s.
+- **Niente più tempeste di svuotamenti con i keyframe grandi**: ad alto bitrate un keyframe può superare la soglia della
+  coda di invio P2P; ogni keyframe faceva ripartire uno svuotamento, che ne chiedeva un altro (sul banco, dopo un
+  ritorno dal background a 19,5 Mbit/s, 10 svuotamenti in 3 s e nessun frame mostrato). Ora uno svuotamento subito dopo
+  un keyframe troppo grande abbassa il bitrate quanto basta perché il keyframe occupi al massimo il 60% della coda.
+  Sul banco (5G): svuotamenti da 18 a 4, keyframe da 23 a 7, latenza p50 da 74 a 58 ms.
+- **Log dei tagli del bitrate**: una riga «Bitrate ridotto dalle statistiche» dice quante volte il bitrate è sceso per
+  coda, perdite o svuotamenti, quanti allarmi della coda sono stati ignorati e quanto del traffico spedito è arrivato.
+
+### Ritorno in LAN
+- **Una sessione partita in 5G torna in LAN rientrando a casa**: il diario della 1.6.1 diceva «non c'è un indirizzo LAN
+  salvato» anche con l'indirizzo salvato, perché in 5G la scelta dei candidati toglieva del tutto la LAN. Ora la LAN
+  resta in fondo alla lista (non viene provata finché l'iPhone è solo su rete cellulare) e serve per il ritorno a casa;
+  quando risponde, la riconnessione prova la LAN per prima (prima sarebbe ripartita dal P2P).
+
+### Altro
+- Il log «Rete in affanno» non mostra più valori come «congestioni 18446744073709551605»: in P2P i contatori sono la
+  somma dei percorsi e possono scendere quando uno si chiude.
+
+### Sviluppo
+- Banco `e2e_transport`: scenario «5G reale (05–07/12)» con episodi di ritardo della radio su andata e ritorno e jitter
+  dell'uplink sulle conferme; contenuto da telefono (schermo a tratti fermo, a tratti con piccoli cambiamenti, a tratti
+  in movimento), anche per Wi-Fi, P2P a casa, relay e LAN stretta; la timeline mostra la coda vista dal client; test
+  `jittery_cellular_with_a_phone_screen_is_not_stuck_at_the_minimum`. Con la 1.6.1 il nuovo scenario dà 1,6 Mbit/s medi,
+  come i log.
+- Controllo del bitrate: `rate::judge_paced`, `Pace`, `CutCounters`, `RateController::note_sent`,
+  `set_jitter_tolerant`, `on_oversized_keyframe`; `VideoSender::payload_sent`; nell'FFI `PhantomHost::rate_cuts`.
+
 ## [1.6.1] - 2026-12-04
 
 Correzioni per la rete mobile e per il P2P, guidate dai test del 30/11–02/12. Il banco di prova ora riproduce quei log

@@ -157,6 +157,9 @@ pub struct VideoSender {
     pub retransmitted: u64,
     /// Frammenti la cui ritrasmissione è stata negata per il budget.
     pub retransmit_denied: u64,
+    /// Byte di payload (dati, parità e ritrasmissioni) consegnati al trasporto finora: si contano come li conta il
+    /// client nelle statistiche (`rx_bytes`), così l'host può confrontare quanto ha spedito con quanto è arrivato.
+    pub payload_sent: u64,
     last_frame_us: Option<u64>,
     rate_bytes_per_s: f64,
     tokens: f64,
@@ -179,6 +182,7 @@ impl VideoSender {
             cache_frames: cache_frames.max(1),
             retransmitted: 0,
             retransmit_denied: 0,
+            payload_sent: 0,
             last_frame_us: None,
             rate_bytes_per_s: 0.0,
             tokens: RETX_BUCKET_BYTES / 2.0,
@@ -196,6 +200,7 @@ impl VideoSender {
     pub fn send_frame(&mut self, frame: &EncodedFrame<'_>) -> Vec<Vec<u8>> {
         let fp = fragment(frame, self.frag_size, self.fec_group);
         let out: Vec<Vec<u8>> = (0..fp.len()).filter_map(|i| fp.datagram(i, self.header(), false)).collect();
+        self.payload_sent += fp.pieces.iter().map(|p| p.payload.len() as u64).sum::<u64>();
         // velocità di invio recente (media mobile), per dimensionare il budget delle ritrasmissioni
         if let Some(last) = self.last_frame_us {
             let dt = frame.capture_ts_us.saturating_sub(last).max(1) as f64 / 1e6;
@@ -237,6 +242,7 @@ impl VideoSender {
                 }
                 self.tokens -= d.len() as f64;
                 self.retransmitted += 1;
+                self.payload_sent += self.cache[idx].pieces.get(i).map_or(0, |p| p.payload.len() as u64);
                 out.push(d);
             }
         }

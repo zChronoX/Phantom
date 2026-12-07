@@ -1,11 +1,15 @@
 # Stato del lavoro
 
-Ultimo aggiornamento: 2026-12-04. Branch `main`, base `8308b77` (v1.6.0) più la v1.6.1 (diff consegnato).
+Ultimo aggiornamento: 2026-12-07. Branch `main`, base `4c74944` (v1.6.1) più la v1.6.2 (diff consegnato).
 Roadmap fino alla 2.0.0: documento di progetto «claude/PHANTOM-HANDOFF-ROADMAP.md».
 Regole di lavoro in `AGENTS.md`; ripresa in `HANDOFF.md`.
 
 ## Ultime release
 
+- **v1.6.2** (2026-12-07): sul 5G il bitrate non resta più al minimo (il controllo scambiava il jitter della radio e lo
+  schermo fermo per congestione: ora confronta quanto l'host spedisce con quanto arriva), niente tempeste di
+  svuotamenti con i keyframe grandi, una sessione partita in 5G torna in LAN rientrando a casa, riga di log con i tagli
+  del bitrate. Il banco riproduce i log della 1.6.1 (schermo da telefono, jitter dell'uplink).
 - **v1.6.1** (2026-12-04): il trasporto P2P non si strozza più con le perdite casuali del Wi-Fi (minimo legato al
   bitrate deciso da Phantom: nei test del 02/12 il bitrate restava a 1–1,7 Mbit/s su 5G e a casa via P2P), i blocchi
   della radio non abbassano il bitrate, parità che non oscilla più, diario del ritorno in LAN. Il banco riproduce ora

@@ -144,6 +144,11 @@ impl SourceDropper {
         self.last_key_bytes = bytes;
     }
 
+    /// Dimensione dell'ultimo keyframe spedito (byte).
+    pub fn last_key_bytes(&self) -> usize {
+        self.last_key_bytes
+    }
+
     fn start_drain(&mut self) {
         self.draining = true;
         self.waiting_key = false;

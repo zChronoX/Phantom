@@ -60,10 +60,12 @@ check(onWifi[1].target == .directQuic(address: "192.168.1.42:47800", isLan: true
 check(onWifi[2].target == .p2pIroh(endpointId: sampleP2p), "priorità 3: P2P integrato iroh")
 check(onWifi[3].target == .directQuic(address: "casa.duckdns.org:47800", isLan: false), "priorità 4: Remoto manuale")
 
-// 5. In 5G/4G (cellularOnly): salta la LAN e va subito su P2P integrato
+// 5. In 5G/4G (cellularOnly): prima P2P integrato e remoto; le LAN in fondo, solo per il ritorno a casa
 let on5g = EndpointCandidateSelector.candidates(for: dev, discoveredLan: "192.168.1.99:47800", cellularOnly: true)
-check(on5g.count == 2, "in 5G salta le LAN e prova solo P2P + remoto")
+check(on5g.count == 4, "in 5G: P2P + remoto, poi le LAN per il ritorno a casa")
 check(on5g[0].target == .p2pIroh(endpointId: sampleP2p), "in 5G primo tentativo immediato su P2P integrato")
+check(on5g[1].target == .directQuic(address: "casa.duckdns.org:47800", isLan: false), "in 5G poi il remoto")
+check(on5g[3].target == .directQuic(address: "192.168.1.42:47800", isLan: true), "in 5G la LAN salvata resta in fondo")
 
 // 6. Deduplicazione quando Bonjour coincide con LAN salvata
 let deduped = EndpointCandidateSelector.candidates(for: dev, discoveredLan: "192.168.1.42:47800", cellularOnly: false)

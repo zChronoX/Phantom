@@ -499,6 +499,23 @@ pub struct FrameSendReport {
     pub request_keyframe: bool,
 }
 
+/// Perché il bitrate è sceso (contatori cumulativi) e ultimo confronto fra spedito e consegnato, per il log.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct RateCuts {
+    /// Riduzioni per congestione.
+    pub congestion: u32,
+    /// Riduzioni per perdite pesanti.
+    pub heavy_loss: u32,
+    /// Riduzioni per svuotamento della coda dell'host.
+    pub drain: u32,
+    /// Allarmi della coda ignorati (consegna al passo, blocco della radio o schermo fermo).
+    pub spared: u32,
+    /// Consegnato / spedito nell'ultima finestra, in percento (`None` se non misurabile).
+    pub delivered_pct: Option<u32>,
+    /// Velocità di consegna nell'ultima finestra (kbit/s), se misurabile.
+    pub delivered_kbps: Option<u32>,
+}
+
 /// Contatori dell'host.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct HostCounters {
@@ -799,6 +816,22 @@ impl PhantomHost {
     /// bitrate. Servono al log per distinguere i blocchi della radio dalla banda che manca.
     pub fn stall_drains(&self) -> u64 {
         lock(&self.inner).host.stall_drains()
+    }
+
+    /// Riduzioni del bitrate per motivo e falsi allarmi della coda ignorati, con l'ultimo confronto fra spedito e
+    /// consegnato: servono al log per capire perché il bitrate scende (o perché non è sceso).
+    pub fn rate_cuts(&self) -> RateCuts {
+        let g = lock(&self.inner);
+        let c = g.host.rate_cuts();
+        let pace = g.host.rate_pace();
+        RateCuts {
+            congestion: c.congestion,
+            heavy_loss: c.heavy_loss,
+            drain: c.drain,
+            spared: c.spared,
+            delivered_pct: pace.map(|p| (p.ratio() * 100.0).round().clamp(0.0, 1000.0) as u32),
+            delivered_kbps: pace.map(|p| (p.rx_bps / 1000).min(u64::from(u32::MAX)) as u32),
+        }
     }
 
     /// Chiede un keyframe dal lato host (vale la distanza minima tra keyframe): lo si legge poi da

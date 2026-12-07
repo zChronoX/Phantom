@@ -23,7 +23,9 @@ struct Scenario {
     name: &'static str,
     link: LinkConfig,
     back: LinkConfig,
-    events: Vec<(u64, LinkConfig)>,
+    events: LinkEvents,
+    /// Eventi sul ritorno (iPhone → host: ping, statistiche e conferme del trasporto).
+    back_events: LinkEvents,
     kind: LinkKind,
     fps: u64,
     seconds: u64,
@@ -37,6 +39,20 @@ struct Scenario {
     use_floor: bool,
     /// In P2P, minimo permanente del trasporto legato al bitrate obiettivo (dalla 1.6.1, come `send_frame_via`).
     p2p_floor: bool,
+    /// Contenuto come lo schermo di un telefono: a tratti fermo (l'encoder con input da Surface non produce frame),
+    /// a tratti con piccoli cambiamenti, a tratti in movimento. `false`: l'encoder riempie sempre il bitrate obiettivo.
+    phone_content: bool,
+}
+
+/// Stato del contenuto dello schermo (vedi `Scenario::phone_content`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Content {
+    /// Niente cambia: nessun frame.
+    Still,
+    /// Piccoli cambiamenti (cursore, orologio, animazioni piccole): frame piccoli, pochi al secondo.
+    Light,
+    /// Scorrimento, video, gioco: l'encoder usa tutto il bitrate.
+    Moving,
 }
 
 /// Numeri di una prova.
@@ -108,12 +124,27 @@ fn run(sc: &Scenario, seed: u64) -> Outcome {
     let mut events = sc.events.clone();
     let mut floor_for: Option<u64> = None;
     events.sort_by_key(|e| e.0);
+    let mut back_events = sc.back_events.clone();
+    back_events.sort_by_key(|e| e.0);
+    let mut next_back = 0usize;
+    let mut cur_back = sc.back.clone();
+    let mut ack_rng = Rng::new(seed ^ 0xACC);
+    let mut content_rng = Rng::new(seed ^ 0xC0_7E);
+    let mut content = Content::Moving;
+    let mut content_until = 0u64;
+    let mut last_light = 0u64;
+    let mut last_ack_at = 0u64;
 
     let mut t = 0u64;
     while t < end {
         while next_event < events.len() && events[next_event].0 <= t {
             sim.set_config(Dir::AtoB, events[next_event].1.clone());
             next_event += 1;
+        }
+        while next_back < back_events.len() && back_events[next_back].0 <= t {
+            cur_back = back_events[next_back].1.clone();
+            sim.set_config(Dir::BtoA, cur_back.clone());
+            next_back += 1;
         }
         sim.advance_to(t);
 
@@ -155,14 +186,45 @@ fn run(sc: &Scenario, seed: u64) -> Outcome {
                 sender.set_floor(host.target_bitrate_bps() * 5 / 4, start + phantom_core::RAMP_GRACE_US);
             }
         }
+        if sc.phone_content && t >= content_until {
+            // tratti da ~1–6 s: fermo 40%, leggero 25%, in movimento 35%
+            let r = content_rng.next_f64();
+            content = if r < 0.40 {
+                Content::Still
+            } else if r < 0.65 {
+                Content::Light
+            } else {
+                Content::Moving
+            };
+            content_until = t + 1_000_000 + content_rng.up_to(5_000_000);
+        }
         while t >= next_frame {
             let bps = host.target_bitrate_bps();
+            // schermo fermo: l'encoder non produce nulla (salvo un keyframe chiesto); leggero: ~5 frame piccoli al secondo
+            let produce = match content {
+                Content::Moving => true,
+                Content::Light => next_frame.saturating_sub(last_light) >= 200_000,
+                Content::Still => false,
+            } || host.wants_keyframe(t);
+            if !produce {
+                next_frame += frame_us;
+                continue;
+            }
+            if content == Content::Light {
+                last_light = next_frame;
+            }
             if !in_pause(&sc.pauses, next_frame) && next_frame >= 5_000_000 {
                 targets.push((next_frame, bps));
             }
             let key = host.wants_keyframe(t);
             let avg = (bps / sc.fps / 8) as f64;
-            let size = if key { (avg * 6.0).max(6_000.0) } else { avg * (0.6 + rng.next_f64() * 0.8) };
+            let size = if key {
+                (avg * 6.0).max(6_000.0)
+            } else if content == Content::Light {
+                (avg * 0.1).max(400.0)
+            } else {
+                avg * (0.6 + rng.next_f64() * 0.8)
+            };
             let plan = host.plan_frame(t, key, sender.queued_bytes(), sender.capacity(), sc.kind);
             if !plan.paused {
                 encoded += 1;
@@ -204,7 +266,14 @@ fn run(sc: &Scenario, seed: u64) -> Outcome {
         }
         while let Some((arr, wire)) = sim.recv(Dir::AtoB) {
             let id = u64::from_be_bytes(wire[..8].try_into().expect("id"));
-            acks.push(Reverse((arr + sc.back.base_delay_us, id)));
+            // le conferme fanno la strada del ritorno: con eventi sul ritorno ne subiscono ritardi e jitter (in ordine)
+            let ack_at = if back_events.is_empty() {
+                arr + sc.back.base_delay_us
+            } else {
+                (arr + cur_back.base_delay_us + ack_rng.up_to(cur_back.jitter_us)).max(last_ack_at)
+            };
+            last_ack_at = ack_at;
+            acks.push(Reverse((ack_at, id)));
             for r in client.on_datagram(arr, &wire[8..]) {
                 sim.send(Dir::BtoA, r);
             }
@@ -231,9 +300,10 @@ fn run(sc: &Scenario, seed: u64) -> Outcome {
         }
         if std::env::var_os("PHANTOM_TIMELINE").is_some() && t.is_multiple_of(1_000_000) && t > 0 {
             println!(
-                "  t={:>3}s obiettivo {:>5.1} Mbit/s · stima trasporto {:>5.1} · finestra {:>6} B · coda {:>6} B · svuotamenti {} · saltati {} · consegnati {} · datagrammi {} ritrasmessi {} parità 1:{} · persi rete {}",
+                "  t={:>3}s obiettivo {:>5.1} Mbit/s · coda vista {:>4} ms · stima trasporto {:>5.1} · finestra {:>6} B · coda {:>6} B · svuotamenti {} · saltati {} · consegnati {} · datagrammi {} ritrasmessi {} parità 1:{} · persi rete {}",
                 t / 1_000_000,
                 host.target_bitrate_bps() as f64 / 1e6,
+                client.queue_delay_us(t).map_or(-1, |q| (q / 1000) as i64),
                 sender.bw_estimate_bps().unwrap_or(0) as f64 / 1e6,
                 sender.window(t),
                 sender.queued_bytes(),
@@ -353,6 +423,7 @@ fn cellular(seconds: u64) -> Scenario {
         events: stalls(&link, 6_000_000, 6_000_000, 400_000, seconds * 1_000_000),
         link,
         back,
+        back_events: Vec::new(),
         kind: LinkKind::P2pDirect,
         fps: 30,
         seconds,
@@ -362,6 +433,7 @@ fn cellular(seconds: u64) -> Scenario {
         pauses: Vec::new(),
         use_floor: true,
         p2p_floor: true,
+        phone_content: false,
     }
 }
 
@@ -390,6 +462,7 @@ fn slow_relay(seconds: u64) -> Scenario {
         link,
         back,
         events: Vec::new(),
+        back_events: Vec::new(),
         kind: LinkKind::Relay,
         fps: 30,
         seconds,
@@ -399,6 +472,7 @@ fn slow_relay(seconds: u64) -> Scenario {
         pauses: Vec::new(),
         use_floor: true,
         p2p_floor: true,
+        phone_content: false,
     }
 }
 
@@ -418,6 +492,7 @@ fn home_wifi(seconds: u64) -> Scenario {
         events: stalls(&link, 8_000_000, 8_000_000, 300_000, seconds * 1_000_000),
         link,
         back,
+        back_events: Vec::new(),
         kind: LinkKind::Lan,
         fps: 60,
         seconds,
@@ -427,6 +502,7 @@ fn home_wifi(seconds: u64) -> Scenario {
         pauses: Vec::new(),
         use_floor: true,
         p2p_floor: true,
+        phone_content: false,
     }
 }
 
@@ -445,6 +521,7 @@ fn congested_lan(seconds: u64) -> Scenario {
         link,
         back,
         events: Vec::new(),
+        back_events: Vec::new(),
         kind: LinkKind::Lan,
         fps: 60,
         seconds,
@@ -454,6 +531,7 @@ fn congested_lan(seconds: u64) -> Scenario {
         pauses: Vec::new(),
         use_floor: true,
         p2p_floor: true,
+        phone_content: false,
     }
 }
 
@@ -475,6 +553,7 @@ fn cellular_lossy(seconds: u64) -> Scenario {
         events: stalls(&link, 5_000_000, 5_000_000, 700_000, seconds * 1_000_000),
         link,
         back,
+        back_events: Vec::new(),
         kind: LinkKind::P2pDirect,
         fps: 30,
         seconds,
@@ -484,6 +563,7 @@ fn cellular_lossy(seconds: u64) -> Scenario {
         pauses: Vec::new(),
         use_floor: true,
         p2p_floor: true,
+        phone_content: false,
     }
 }
 
@@ -504,6 +584,7 @@ fn home_p2p(seconds: u64) -> Scenario {
         events: stalls(&link, 8_000_000, 8_000_000, 300_000, seconds * 1_000_000),
         link,
         back,
+        back_events: Vec::new(),
         kind: LinkKind::P2pDirect,
         fps: 30,
         seconds,
@@ -513,6 +594,79 @@ fn home_p2p(seconds: u64) -> Scenario {
         pauses: Vec::new(),
         use_floor: true,
         p2p_floor: true,
+        phone_content: false,
+    }
+}
+
+/// Eventi su un collegamento: (istante in µs, nuova configurazione).
+type LinkEvents = Vec<(u64, LinkConfig)>;
+
+/// Episodi della radio cellulare: ritardi in più su andata e ritorno che durano qualche centinaio di ms (lo
+/// scheduler e i cicli di risparmio della radio, che a bitrate basso intervengono più spesso) e blocchi più lunghi. Il
+/// ritardo in più scende a gradini da 25 ms; il collegamento è FIFO, quindi nessuno sorpassa.
+fn radio_episodes(link: &LinkConfig, back: &LinkConfig, seconds: u64, seed: u64) -> (LinkEvents, LinkEvents) {
+    let mut rng = Rng::new(seed);
+    let (mut fwd, mut rev) = (Vec::new(), Vec::new());
+    let end = seconds * 1_000_000;
+    let mut t = 1_500_000u64;
+    while t < end {
+        // un blocco vero ogni ~8 s in media, altrimenti un episodio di ritardo
+        let stall = rng.chance(0.15);
+        let (extra, dur) = if stall {
+            (400_000 + rng.up_to(800_000), 400_000 + rng.up_to(800_000))
+        } else {
+            (30_000 + rng.up_to(150_000), 150_000 + rng.up_to(450_000))
+        };
+        // il ritardo può cadere sull'andata, sul ritorno o su entrambi
+        let which = rng.up_to(3);
+        let steps = (extra / 25_000).max(1);
+        for s in 0..=steps {
+            let at = t + dur * s / steps;
+            let e = extra.saturating_sub(s * 25_000).min(extra);
+            let e = if s == steps { 0 } else { e };
+            if which != 1 {
+                fwd.push((at, LinkConfig { base_delay_us: link.base_delay_us + e, ..link.clone() }));
+            }
+            if which != 0 {
+                rev.push((at, LinkConfig { base_delay_us: back.base_delay_us + e, ..back.clone() }));
+            }
+        }
+        t += dur + 300_000 + rng.up_to(2_400_000);
+    }
+    (fwd, rev)
+}
+
+/// 5G come nei test della 1.6.1 (05–07/12): RTT 45–150 ms che oscilla di continuo anche a 1 Mbit/s (l'HUD dava una
+/// «coda» stabile di 12–29 ms), blocchi da mezzo secondo e più, poche perdite; la banda c'è (ogni sessione parte a
+/// 10–14,6 Mbit/s per 5–30 s senza perdite), ma il bitrate è rimasto a 1,0 Mbit/s per quasi tutto il tempo.
+fn cellular_dec(seconds: u64) -> Scenario {
+    let link = LinkConfig {
+        base_delay_us: 22_000,
+        jitter_us: 12_000,
+        loss: 0.002,
+        bandwidth_bps: Some(30_000_000),
+        queue_bytes: 768 * 1024,
+        ..LinkConfig::ideal()
+    };
+    // l'uplink del 5G (richiesta e assegnazione dello slot) aggiunge 0–50 ms a ogni pacchetto dell'iPhone
+    let back = LinkConfig { base_delay_us: 22_000, jitter_us: 50_000, ..LinkConfig::ideal() };
+    let (events, back_events) = radio_episodes(&link, &back, seconds, 0x5_6D);
+    Scenario {
+        name: "5G reale (05–07/12)",
+        link,
+        back,
+        events,
+        back_events,
+        kind: LinkKind::P2pDirect,
+        fps: 30,
+        seconds,
+        start_bps: 6_000_000,
+        min_bps: 1_000_000,
+        max_bps: 20_000_000,
+        pauses: Vec::new(),
+        use_floor: true,
+        p2p_floor: true,
+        phone_content: true,
     }
 }
 
@@ -520,6 +674,7 @@ fn home_p2p(seconds: u64) -> Scenario {
 #[ignore]
 fn transport_report() {
     for sc in [
+        cellular_dec(120),
         cellular(90),
         cellular_with_pauses(100),
         cellular_lossy(90),
@@ -529,6 +684,10 @@ fn transport_report() {
         congested_lan(40),
     ] {
         report(sc.name, &average(&sc, 1..4));
+    }
+    for sc in [home_wifi(60), home_p2p(60), slow_relay(60), congested_lan(40)] {
+        let name = format!("{}, schermo da telefono", sc.name);
+        report(&name, &average(&Scenario { phone_content: true, ..sc }, 1..4));
     }
     for sc in [cellular_lossy(90), home_p2p(60)] {
         let name = format!("{}, senza minimo P2P", sc.name);
@@ -546,6 +705,7 @@ fn transport_timeline() {
         Ok("5g") => cellular(40),
         Ok("5g-perdite") => cellular_lossy(40),
         Ok("casa-p2p") => home_p2p(40),
+        Ok("5g-reale") => cellular_dec(60),
         _ => cellular_with_pauses(60),
     };
     report(sc.name, &run(&sc, 1));
@@ -607,9 +767,31 @@ fn lossy_p2p_is_not_strangled_by_the_transport() {
         let without = average(&Scenario { p2p_floor: false, ..sc.clone() }, 1..3);
         report(&format!("{} con minimo", sc.name), &with);
         report(&format!("{} senza minimo", sc.name), &without);
-        assert!(without.avg_target_bps < 3_000_000.0, "il banco riproduce i log: {:.1}", without.avg_target_bps / 1e6);
+        // senza il minimo il banco riproduceva i log del 02/12 (1,1 e 1,4 Mbit/s); dalla 1.6.2 il controllo del bitrate
+        // regge un po' meglio anche senza, ma il minimo resta decisivo
+        assert!(without.avg_target_bps < 4_000_000.0, "senza minimo: {:.1}", without.avg_target_bps / 1e6);
         assert!(with.avg_target_bps >= 8_000_000.0, "bitrate {:.1}", with.avg_target_bps / 1e6);
         assert!(with.frames_delivered > without.frames_delivered);
-        assert!(with.latency_p50_ms < without.latency_p50_ms);
+        // senza minimo a volte non arriva quasi nulla e la latenza non è nemmeno calcolabile (NaN)
+        assert!(without.latency_p50_ms.is_nan() || with.latency_p50_ms < without.latency_p50_ms);
     }
+}
+
+/// 5G dei test della 1.6.1 (jitter della radio sull'uplink, contenuto da telefono con lo schermo spesso fermo): con la
+/// 1.6.1 il bitrate scendeva al minimo come nei log (1,6 Mbit/s medi sul banco, 1,0 nella realtà); dalla 1.6.2 la coda
+/// alta abbassa il bitrate solo se il collegamento non consegna quanto si spedisce.
+#[test]
+fn jittery_cellular_with_a_phone_screen_is_not_stuck_at_the_minimum() {
+    let o = average(&cellular_dec(90), 1..3);
+    report("5G reale", &o);
+    assert!(o.avg_target_bps >= 8_000_000.0, "bitrate {:.1}", o.avg_target_bps / 1e6);
+    assert!(o.share_above_720p > 0.6, "sopra la soglia di 720p per il {:.0}%", o.share_above_720p * 100.0);
+    assert!(o.keyframes <= 12, "keyframe {}", o.keyframes);
+    // LAN e relay con lo stesso contenuto: niente code lunghe in cambio
+    let wifi = average(&Scenario { phone_content: true, ..home_wifi(40) }, 1..3);
+    report("Wi-Fi, schermo da telefono", &wifi);
+    assert!(wifi.avg_target_bps >= 10_000_000.0, "bitrate {:.1}", wifi.avg_target_bps / 1e6);
+    assert!(wifi.latency_p50_ms < 20.0);
+    let relay = average(&slow_relay(40), 1..3);
+    assert!(relay.latency_p50_ms < 260.0, "latenza relay {:.0} ms", relay.latency_p50_ms);
 }

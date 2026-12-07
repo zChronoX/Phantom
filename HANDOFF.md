@@ -1,9 +1,65 @@
 # Handoff
 
 Scritto: 2026-11-20; aggiornato il 2026-11-24 con la **v1.5.0** (frammenti che seguono la MTU, stalli assorbiti dalla coda, qualità stabile con backoff delle risalite, parità adattiva, ritorno in LAN, diagnosi in un tocco, HUD compatta, silenzio e video in pausa in background, avvio automatico dell'host, limiti di QP, README). Roadmap completa nel documento di progetto «claude/PHANTOM-HANDOFF-ROADMAP.md».
-Branch: main - base `8308b77` (v1.6.0, commit e tag dell'utente) + v1.6.1 consegnata come diff (vedi «Uncommitted changes»). I commit li fa l'utente: si consegna un `.diff` e un messaggio di commit, niente `format-patch`.
+Branch: main - base `4c74944` (v1.6.1, commit e tag dell'utente) + v1.6.2 consegnata come diff (vedi «Uncommitted changes»). I commit li fa l'utente: si consegna un `.diff` e un messaggio di commit, niente `format-patch`.
 Cartella sul PC: `C:\Users\Giovanni\Documents\Progetti personali\Phantom\Phantom` (spostata dall'utente).
 Archivio locale: `archive/f0-avsamplebuffer` - commit 04361a0
+
+## Esito dei test 1.6.1 (05–07/12) e risposta della 1.6.2 (07/12)
+
+Tre diagnosi: 05/12 LAN (31 min), 06/12 con sessioni 5G del 05/12 sera e del 06/12 pomeriggio, 07/12 con 5G del 06/12
+sera e del 07/12 mattina. Nessuna sessione a casa via P2P.
+- LAN: come la 1.6.0 (864×1920, 11–15 Mbit/s, 0,8 svuotamenti/min, 10 frame saltati/min). Un blocco del Wi-Fi da 2,6 s
+  alle 13:30 porta a 720p per 2 minuti. «encoder 0 fps · ricevuti 0 fps» nell'HUD a schermo fermo: normale (con
+  l'input da Surface l'encoder non produce frame se nulla cambia).
+- 5G (RTT 45–150 ms): bitrate 1,0–1,7 Mbit/s, 9–12 svuotamenti/min (solo ~25% «per blocco della rete»), 111–164
+  frame saltati/min, latenza 292 ms (p95 339), 279 keyframe in ~10 min di primo piano. Come la 1.6.0 (1,0 Mbit/s,
+  11 svuotamenti/min, 159 saltati/min). La 1.6.1 ha tolto le perdite (quasi tutte le righe «persi 0») e la finestra è
+  67–121 KB (prima 5–35), ma il bitrate non sale. Ogni sessione parte a 10–14,6 Mbit/s per 5–30 s senza perdite e
+  crolla a 1,0 in pochi secondi: la banda c'è.
+- Diario dell'iPhone: «Ritorno in LAN non possibile: per questo dispositivo non c'è un indirizzo LAN salvato» a ogni
+  sessione partita in 5G.
+- Log Android: «congestioni 18446744073709551605» (contatore P2P che scende, sottrazione senza segno).
+
+Cause trovate:
+- **Controllo del bitrate** (`rate.rs`): coda ≥ 60 ms = congestione, con discesa alla velocità di consegna degli
+  ultimi 200 ms (fino a metà per colpo, ogni 300 ms). Sul 5G il RTT oscilla di decine di ms da solo (HUD: «coda» 12–29
+  ms a 1 Mbit/s); lo schermo del telefono è spesso fermo, l'encoder non produce frame e la velocità di consegna è
+  quasi zero: un falso allarme → bitrate al minimo. Per risalire serve una coda < 8 ms, rara sul 5G; il tetto
+  (velocità × 0,82) resta al minimo. Il banco non lo vedeva perché il suo encoder riempiva sempre il bitrate.
+- **Ritorno in LAN** (`PairingModels.swift`): con l'iPhone solo su rete cellulare `EndpointCandidateSelector` toglieva
+  del tutto la LAN, quindi la sessione non aveva un indirizzo da sondare.
+
+Risposta della 1.6.2:
+- `rate.rs`: `RateController::note_sent` (byte di payload consegnati al trasporto, `VideoSender::payload_sent`, stessa
+  unità di `rx_bytes`), `Pace` (spedito sfasato di un RTT recente, consegnato, «silenzio» = intervallo fra due
+  statistiche con < 10% consegnato), `judge_paced`. In P2P diretto (`set_jitter_tolerant`, impostato da
+  `Host::plan_frame`): coda alta = congestione solo con consegna < 85% (93% con perdite) o coda alta per 3 statistiche
+  di fila (600 ms), mai a schermo fermo (< 10% dell'obiettivo spedito) o con un silenzio; discesa alla consegna della
+  finestra da 1,5 s; salita anche con coda < 35 ms se consegna ≥ 93% e spedito ≥ 50% dell'obiettivo. In LAN e relay
+  la coda alta resta congestione (salvo schermo fermo e silenzio), discesa come prima, salita solo sotto 8 ms. Senza
+  `note_sent` tutto come prima.
+- `Host::on_drain_started` + `RateController::on_oversized_keyframe`: uno svuotamento entro 1,5 s da un keyframe più
+  grande del 60% della soglia della coda (80% della capacità) abbassa subito il bitrate in proporzione e fissa un tetto
+  (anche nel periodo di avvio). Sul banco evitava 10 svuotamenti in 3 s al ritorno dal background a 19,5 Mbit/s.
+- Log: `PhantomHost::rate_cuts` (FFI) → riga «Bitrate ridotto dalle statistiche (ultimi 5 s): …» con tagli per coda,
+  perdite e svuotamenti, allarmi ignorati e percentuale consegnata; `counterDelta` per i contatori P2P che scendono.
+- iPhone: in 5G le LAN restano in fondo ai candidati (la sessione non le prova finché è solo su rete cellulare); al
+  ritorno in LAN la riconnessione prova la LAN per prima.
+- Banco: `cellular_dec` («5G reale (05–07/12)»: episodi di ritardo su andata e ritorno, jitter 0–50 ms sull'uplink e
+  sulle conferme, `back_events`), `phone_content` (schermo fermo 40%, leggero 25%, in movimento 35%). Numeri (media
+  di 3 seed, prima → dopo): 5G reale 1,6 → 11,5 Mbit/s, sopra 720p 5% → 67%; Wi-Fi con contenuto da telefono 7,3 →
+  13,1; 5G (25/11) svuotamenti 18 → 4, keyframe 23 → 7, latenza p50 74 → 58 ms (bitrate 17,0 → 9,8: il tetto dei
+  keyframe); relay lento p50 208 → 181 ms; LAN stretta invariata.
+- Provato e scartato: sfasamento con il RTT di base (gli episodi di ritardo della radio sembravano banda mancante:
+  5G reale 10,6); congestione anche con coda moderata e consegna in ritardo (5G reale 10,1, relay invariato); minimo
+  di finestra P2P di almeno 250 ms di ritmo (5G reale 19,6 ma latenza p50 su 5G 67 → 96 ms, relay 221 → 306).
+- Rimandato: LTR (P1.3). Con il bitrate che sale svuotamenti e keyframe dovrebbero calare molto; misurare prima
+  l'effetto della 1.6.2, poi decidere se serve ancora.
+
+Da verificare nei test della 1.6.2: su 5G bitrate sopra 5 Mbit/s per buona parte del tempo e 720p; righe «Bitrate
+ridotto dalle statistiche» rare, con «allarmi della coda ignorati» > 0; meno keyframe; latenza su 5G (1.6.1: 292/339);
+rientrando a casa in P2P la riga «LAN di nuovo raggiungibile … passo dal P2P alla LAN»; in LAN nessun peggioramento.
 
 ## Esito dei test 1.6.0 (30/11–02/12) e risposta della 1.6.1 (04/12)
 
@@ -384,6 +440,13 @@ Atteso: cinque blocchi, ognuno con «Tutti i test superati» (l'ultimo è
 «sessione (apertura e chiusura)»).
 
 ## Uncommitted changes
+
+**v1.6.2** (base: v1.6.1 = commit `4c74944`). Consegnata come `phantom-v1.6.2.diff` + messaggio di commit, preparata
+dal clone del container (PC acceso, diff scritto anche nella cartella del repo). Verificato nel container: fmt, clippy
+`-D warnings`, `cargo test --workspace --release` (core 73, e2e_netsim 10, e2e_transport 6, video 14, netsim 18, FFI
+17), `cargo doc -D warnings`, binding Kotlin e Swift rigenerati, `kotlinc` di `main` + test, test JVM, Swift senza
+errori di sintassi (tree-sitter). Banco: `cargo test --release -p phantom-core --test e2e_transport -- --ignored
+--nocapture` (report) e `PHANTOM_TIMELINE=1 PHANTOM_SCENARIO=5g-reale` (sequenza del nuovo scenario).
 
 **v1.6.1** (base: v1.6.0 = commit `8308b77`). Consegnata come `phantom-v1.6.1.diff` + messaggio di commit, preparata
 dal clone del container con il PC spento. Verificato nel container: fmt, clippy `-D warnings`,

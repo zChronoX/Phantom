@@ -51,6 +51,8 @@ pub const DRAIN_FORGIVE_US: u64 = 20_000_000;
 pub const STALL_LOOKBACK_US: u64 = 2_000_000;
 /// Coda ferma per almeno questo tempo di fila = blocco del collegamento, non poca banda (µs).
 pub const STALL_MIN_US: u64 = 250_000;
+/// Uno svuotamento che parte entro questo tempo da un keyframe troppo grande per la coda è colpa del keyframe (µs).
+pub const OVERSIZED_KEY_WINDOW_US: u64 = 1_500_000;
 
 /// Pacchetti audio in attesa sul client: coda corta per evitare accumulo di latenza.
 const MAX_PENDING_AUDIO: usize = 64;
@@ -294,6 +296,10 @@ pub struct Host {
     ramp_until_us: Option<u64>,
     /// Ultimo svuotamento della coda visto da [`Host::on_queue_drain`].
     last_drain_us: Option<u64>,
+    /// Ultimo keyframe spedito (orologio dell'host).
+    last_key_sent_us: Option<u64>,
+    /// Soglia massima della coda di invio (byte), dall'ultimo [`Host::plan_frame`].
+    queue_cap_bytes: usize,
     /// Scarto alla sorgente quando la coda di invio del trasporto è troppo lunga.
     dropper: SourceDropper,
     /// Inizio dell'ultimo periodo di avvio dovuto a un ritorno dal background (non all'apertura).
@@ -345,6 +351,8 @@ impl Host {
             video_paused_until_us: None,
             ramp_until_us: None,
             last_drain_us: None,
+            last_key_sent_us: None,
+            queue_cap_bytes: 0,
             dropper: SourceDropper::new(),
             resume_started_us: None,
             sent_total: 0,
@@ -650,6 +658,8 @@ impl Host {
         while self.queue_samples.front().is_some_and(|&(t, _, _)| now_us.saturating_sub(t) > STALL_LOOKBACK_US) {
             self.queue_samples.pop_front();
         }
+        self.rate.set_jitter_tolerant(link == LinkKind::P2pDirect);
+        self.queue_cap_bytes = capacity_bytes * 4 / 5;
         let window_ms = if self.in_ramp(now_us) { pacing::RAMP_QUEUE_WINDOW_MS } else { link.queue_window_ms() };
         let limit = self.dropper.limit_bytes(self.target_bitrate_bps(), window_ms, capacity_bytes * 4 / 5);
         let drains = self.dropper.drains();
@@ -657,9 +667,7 @@ impl Host {
         if self.dropper.drains() > drains {
             // coda oltre la soglia: congestione anche se il client non l'ha ancora vista (in P2P uno svuotamento
             // isolato, o dovuto a un blocco della radio, non abbassa il bitrate)
-            let forgiving = link != LinkKind::Lan;
-            let stalled = forgiving && self.queue_stalled(now_us);
-            self.on_queue_drain_cause(now_us, forgiving, stalled);
+            self.on_drain_started(now_us, link);
             plan.drain_started = true;
         }
         if outcome.request_keyframe {
@@ -673,8 +681,10 @@ impl Host {
     /// trasporto a buttarne di più vecchi già in coda. Restituisce `true` se è partito uno svuotamento.
     pub fn frame_sent(&mut self, now_us: u64, key: bool, bytes: usize, overflows: u32, link: LinkKind) -> bool {
         self.sent_total = self.sent_total.saturating_add(bytes as u64);
+        self.rate.note_sent(now_us, self.video.payload_sent);
         if key {
             self.dropper.on_keyframe_sent(bytes);
+            self.last_key_sent_us = Some(now_us);
         }
         if overflows == 0 {
             return false;
@@ -683,12 +693,27 @@ impl Host {
         let drains = self.dropper.drains();
         self.dropper.on_queue_overflow();
         if self.dropper.drains() > drains {
-            let forgiving = link != LinkKind::Lan;
-            let stalled = forgiving && self.queue_stalled(now_us);
-            self.on_queue_drain_cause(now_us, forgiving, stalled);
+            self.on_drain_started(now_us, link);
             return true;
         }
         false
+    }
+
+    /// È partito uno svuotamento: se segue un keyframe troppo grande per la coda è colpa sua (ogni keyframe farebbe
+    /// ripartire lo svuotamento: sul banco, a 19,5 Mbit/s dopo un ritorno dal background, 10 svuotamenti in 3 s e nessun
+    /// frame mostrato) e il bitrate scende subito quanto basta; altrimenti vedi [`Host::on_queue_drain_cause`].
+    fn on_drain_started(&mut self, now_us: u64, link: LinkKind) {
+        let after_key = self.last_key_sent_us.is_some_and(|t| now_us.saturating_sub(t) <= OVERSIZED_KEY_WINDOW_US);
+        if after_key
+            && self.queue_cap_bytes > 0
+            && self.rate.on_oversized_keyframe(now_us, self.dropper.last_key_bytes(), self.queue_cap_bytes)
+        {
+            self.last_drain_us = Some(now_us);
+            return;
+        }
+        let forgiving = link != LinkKind::Lan;
+        let stalled = forgiving && self.queue_stalled(now_us);
+        self.on_queue_drain_cause(now_us, forgiving, stalled);
     }
 
     /// `true` se negli ultimi [`STALL_LOOKBACK_US`] la coda di invio è rimasta ferma (piena e senza che uscisse quasi
@@ -725,6 +750,16 @@ impl Host {
     /// Svuotamenti della coda finora.
     pub fn queue_drains(&self) -> u64 {
         self.dropper.drains()
+    }
+
+    /// Riduzioni del bitrate per motivo e falsi allarmi della coda ignorati (vedi [`rate::CutCounters`]).
+    pub fn rate_cuts(&self) -> rate::CutCounters {
+        self.rate.cut_counters()
+    }
+
+    /// Ultimo confronto fra spedito e consegnato del controllo del bitrate (vedi [`rate::Pace`]).
+    pub fn rate_pace(&self) -> Option<rate::Pace> {
+        self.rate.last_pace()
     }
 
     /// Svuotamenti dovuti a un blocco del collegamento (vedi [`Host::queue_stalled`]): non hanno abbassato il bitrate.
@@ -819,7 +854,10 @@ impl Host {
                     out.push(b);
                 }
             }
-            Message::Nack { frame_id, missing } => out.extend(self.video.on_nack(now_us, frame_id, &missing)),
+            Message::Nack { frame_id, missing } => {
+                out.extend(self.video.on_nack(now_us, frame_id, &missing));
+                self.rate.note_sent(now_us, self.video.payload_sent);
+            }
             Message::Stats(s) => {
                 // in pausa e subito dopo il ritorno il giudizio sarebbe falsato: si osserva soltanto
                 let quiet = self.video_paused_until_us.is_some() || self.in_ramp(now_us);

@@ -726,6 +726,9 @@ class PhantomHostSession(
                     var loggedDrains = 0L
                     var loggedStallDrains = 0L
                     var loggedTooLarge = 0L
+                    // tagli del bitrate decisi dalle statistiche del client (coda e perdite) e allarmi ignorati, dalla 1.6.2
+                    var loggedRateCuts = 0L
+                    var loggedSpared = 0L
                     var loggedFecGroup = -1
                     while (running.get() && clientActive.get() && !conn.isClosed() && !phantomHost.isClosed()) {
                         val nowMs = SystemClock.elapsedRealtime()
@@ -915,8 +918,10 @@ class PhantomHostSession(
                             // congestione piccola con RTT normale dice «controllo di congestione».
                             val quic = try {
                                 val ls = conn.linkStats()
-                                val lost = ls.lostPackets - loggedLost
-                                val cong = ls.congestionEvents - loggedCongestion
+                                // in P2P i contatori sono la somma dei percorsi: se un percorso si chiude possono scendere
+                                // (nella 1.6.1 il log mostrava «congestioni 18446744073709551605»)
+                                val lost = counterDelta(ls.lostPackets, loggedLost)
+                                val cong = counterDelta(ls.congestionEvents, loggedCongestion)
                                 loggedLost = ls.lostPackets
                                 loggedCongestion = ls.congestionEvents
                                 " · QUIC RTT ${ls.rttUs / 1000u} ms, finestra ${ls.cwndBytes / 1024u} KB, persi $lost, " +
@@ -951,6 +956,32 @@ class PhantomHostSession(
                                 )
                                 loggedOverflows = overflows
                                 loggedErrors = errors
+                            }
+                            // Perché il bitrate scende: dalla 1.6.2 una coda alta abbassa il bitrate solo se il collegamento non
+                            // consegna quanto si spedisce (sul 5G il jitter della radio la faceva scattare di continuo e, a
+                            // schermo fermo, portava il bitrate al minimo). Una riga solo quando le statistiche hanno tagliato.
+                            val cuts = try {
+                                phantomHost.rateCuts()
+                            } catch (_: Throwable) {
+                                null
+                            }
+                            if (cuts != null) {
+                                val statCuts = cuts.congestion.toLong() + cuts.heavyLoss.toLong()
+                                val spared = cuts.spared.toLong()
+                                if (statCuts != loggedRateCuts) {
+                                    val pace = cuts.deliveredPct?.let { pct ->
+                                        " · consegnato $pct% di quanto spedito" +
+                                            (cuts.deliveredKbps?.let { " (${"%.1f".format(java.util.Locale.ROOT, it.toLong() / 1000.0)} Mbps)" } ?: "")
+                                    } ?: ""
+                                    onLog(
+                                        "Bitrate ridotto dalle statistiche (ultimi 5 s): ${statCuts - loggedRateCuts} volte " +
+                                            "(in tutto ${cuts.congestion} per coda, ${cuts.heavyLoss} per perdite, ${cuts.drain} per svuotamenti) · " +
+                                            "allarmi della coda ignorati ${spared - loggedSpared}$pace · " +
+                                            "obiettivo ${"%.1f".format(java.util.Locale.ROOT, phantomHost.targetBitrateBps().toLong() / 1_000_000.0)} Mbps",
+                                    )
+                                    loggedSpared = spared
+                                }
+                                loggedRateCuts = statCuts
                             }
                             loggedSkipped = skipped
                             loggedDrains = drained
@@ -1120,3 +1151,6 @@ class PhantomHostSession(
 
 /** Righe di log tenute per la diagnosi chiesta dall'iPhone. */
 private const val MAX_LOG_LINES = 400
+
+/** Differenza fra due letture di un contatore che può anche scendere (somma dei percorsi P2P): mai sotto zero. */
+internal fun counterDelta(now: ULong, before: ULong): ULong = if (now >= before) now - before else 0uL

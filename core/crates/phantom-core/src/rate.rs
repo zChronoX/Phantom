@@ -13,12 +13,28 @@
 //! - **tutto bene** = coda misurata e bassa: si può salire, anche se c'è qualche perdita;
 //! - altrimenti si resta dove si è.
 //!
+//! **Il passo della consegna (dalla 1.6.2).** L'host sa quanto ha spedito; il client dice quanto ha ricevuto. Sul 5G
+//! il RTT oscilla di decine di ms anche con il collegamento scarico (nei test della 1.6.1 l'HUD mostrava una «coda» di
+//! 12–29 ms a 1 Mbit/s) e la radio si blocca per qualche centinaio di ms: la coda da sola non basta più a dire
+//! «congestione». E l'encoder non riempie il bitrate: a schermo fermo non produce frame, quindi la velocità di consegna
+//! non misura la capacità. Prima ogni falso allarme della coda portava il bitrate a quella velocità (con lo schermo
+//! fermo, quasi zero) e il controllo restava al minimo per tutta la sessione. Ora, quando il confronto è possibile:
+//!
+//! - la coda alta è congestione solo se il collegamento **non consegna quanto si spedisce** (confronto su
+//!   [`PACE_WINDOW_US`], sfasato di un RTT), e non c'è stato un blocco (un intervallo fra due statistiche senza quasi
+//!   nulla consegnato mentre si spediva): a schermo fermo, durante un blocco o con la consegna al passo si resta;
+//! - la discesa va a poco meno della velocità di consegna misurata su tutta la finestra, non sugli ultimi 200 ms;
+//! - con la consegna al passo, poche perdite e una coda moderata (sotto [`QUEUE_JITTER_US`]) si sale anche se la coda
+//!   non è sotto [`QUEUE_LOW_US`]: è il jitter della radio, non una coda nostra.
+//!
 //! Si parte basso e si sale in fretta («startup») finché non c'è congestione, così il RTT di riferimento viene misurato
 //! a collegamento scarico; poi si sale piano e si scende in fretta. Il tetto serve perché sondare di continuo oltre la
 //! capacità costerebbe caro: ogni frame perso obbliga a un keyframe e a circa 300 ms di immagine ferma. Si rialza piano
 //! ogni qualche secondo, per accorgersi se la capacità è aumentata, e si dimentica dopo un lungo periodo tranquillo.
 //!
 //! Il controllo completo (stima della banda, sonde, equità con altro traffico) è previsto nella fase 5.
+
+use std::collections::VecDeque;
 
 use phantom_proto::{Stats, QUEUE_DELAY_UNKNOWN};
 
@@ -71,6 +87,37 @@ pub const STALL_DECREASE_FACTOR: f64 = 0.85;
 pub const STALL_CEILING_FACTOR: f64 = 0.95;
 /// Il tetto si dimentica dopo questo tempo senza congestioni, ma mai prima di due intervalli di sonda (µs).
 pub const CEILING_FORGET_US: u64 = 60_000_000;
+/// Finestra del confronto fra spedito e consegnato (µs). Abbastanza lunga da non scambiare per congestione i ritardi
+/// di qualche centinaio di ms della radio, abbastanza corta da accorgersi in fretta di una banda che manca.
+pub const PACE_WINDOW_US: u64 = 1_500_000;
+/// Il confronto vale solo su almeno questo tempo (µs).
+pub const PACE_MIN_WINDOW_US: u64 = 800_000;
+/// Consegnato sotto questa frazione dello spedito: il collegamento non tiene il passo (con la coda alta, congestione).
+pub const BEHIND_RATIO: f64 = 0.85;
+/// Come sopra quando oltre alla coda ci sono perdite di frame: le perdite per coda piena tolgono poco al consegnato.
+pub const BEHIND_RATIO_WITH_LOSS: f64 = 0.93;
+/// Per salire con una coda moderata il consegnato deve essere almeno questa frazione dello spedito.
+pub const STEADY_RATIO: f64 = 0.93;
+/// Coda sotto la quale, con la consegna al passo e poche perdite, si sale anche oltre [`QUEUE_LOW_US`] (µs): sul 5G il
+/// RTT oscilla di decine di ms anche a collegamento scarico.
+pub const QUEUE_JITTER_US: u32 = 35_000;
+/// Per salire con una coda moderata bisogna aver spedito almeno questa frazione dell'obiettivo: senza traffico il
+/// collegamento non ha dimostrato nulla.
+pub const CLIMB_MIN_LOAD: f64 = 0.5;
+/// Sotto questa frazione dell'obiettivo l'host è quasi fermo (schermo immobile): la coda non dice nulla su di noi.
+pub const IDLE_LOAD: f64 = 0.1;
+/// Un intervallo fra due statistiche in cui è arrivato meno di questa frazione di quanto era partito è un blocco del
+/// collegamento, non una banda più bassa (con poca banda la consegna rallenta ma non si ferma).
+pub const SILENCE_RATIO: f64 = 0.1;
+/// Per giudicare un blocco l'intervallo deve aver visto partire almeno tanti byte.
+const SILENCE_MIN_BYTES: u64 = 2_000;
+/// Quota massima della soglia della coda di invio che un keyframe può occupare (vedi
+/// [`RateController::on_oversized_keyframe`]).
+pub const KEY_QUEUE_SHARE: f64 = 0.6;
+/// Statistiche di fila (da 200 ms) con la coda alta oltre le quali è congestione anche con la consegna quasi al passo:
+/// superando di poco la capacità si consegna il 90–95% di quanto si spedisce, ma la coda cresce e resta. I ritardi
+/// della radio durano meno.
+pub const PERSISTENT_QUEUE_WINDOWS: u32 = 3;
 
 /// Fase del controllo.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,6 +142,17 @@ pub enum Verdict {
     Hold,
 }
 
+impl Verdict {
+    /// Con pochi frame nella finestra l'unico giudizio che conta è la congestione: tutto il resto diventa `Hold`.
+    fn congestion_or_hold(self) -> Verdict {
+        if self == Verdict::Congested {
+            self
+        } else {
+            Verdict::Hold
+        }
+    }
+}
+
 /// Giudica una finestra: `loss` è la frazione di frame persi, `queue_us` la coda misurata (`None` = non misurabile).
 ///
 /// Una coda misurata e bassa vince su tutto: se la coda è vuota, le perdite non vengono da un collegamento intasato e
@@ -110,6 +168,87 @@ pub fn judge(loss: f64, queue_us: Option<u32>) -> Verdict {
         Some(q) if q >= QUEUE_LOW_US && loss >= LOSS_ALONE => Verdict::HeavyLoss,
         Some(q) if q < QUEUE_LOW_US => Verdict::Fine,
         Some(_) => Verdict::Hold,
+    }
+}
+
+/// Perché il bitrate è sceso, per il log (contatori cumulativi).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CutCounters {
+    /// Riduzioni per congestione (coda alta e consegna che non tiene il passo, o coda alta che resta).
+    pub congestion: u32,
+    /// Riduzioni per perdite pesanti.
+    pub heavy_loss: u32,
+    /// Riduzioni per uno svuotamento della coda dell'host ([`RateController::on_send_stall`]).
+    pub drain: u32,
+    /// Statistiche con la coda alta che **non** hanno abbassato il bitrate, perché la consegna era al passo, il
+    /// collegamento era bloccato o l'host quasi fermo (schermo immobile): i falsi allarmi del jitter (dalla 1.6.2).
+    pub spared: u32,
+}
+
+/// Confronto fra quanto l'host ha spedito e quanto il client ha ricevuto in una finestra recente.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pace {
+    /// Velocità di invio (bit/s), sfasata di un RTT per confrontarla con quella di consegna.
+    pub sent_bps: u64,
+    /// Velocità di consegna (bit/s).
+    pub rx_bps: u64,
+    /// Nella finestra c'è stato un intervallo in cui non è arrivato quasi nulla mentre si spediva (blocco).
+    pub silence: bool,
+}
+
+impl Pace {
+    /// Consegnato / spedito.
+    pub fn ratio(&self) -> f64 {
+        if self.sent_bps == 0 {
+            1.0
+        } else {
+            self.rx_bps as f64 / self.sent_bps as f64
+        }
+    }
+}
+
+/// Come [`judge`], ma con il confronto fra spedito e consegnato (`pace`) e il bitrate attuale (`bitrate_bps`);
+/// `persistent` dice che la coda è alta da [`PERSISTENT_QUEUE_WINDOWS`] statistiche di fila. Senza confronto si
+/// comporta esattamente come [`judge`].
+///
+/// Con `jitter_tolerant` (P2P diretto, cioè 5G o un altro Wi-Fi) valgono tutte le regole del passo della consegna.
+/// Senza (LAN e relay, dove il RTT non oscilla per conto suo) la coda alta resta congestione come prima, salvo a schermo
+/// fermo e durante un blocco del collegamento, e si sale solo con la coda sotto [`QUEUE_LOW_US`].
+pub fn judge_paced(
+    loss: f64,
+    queue_us: Option<u32>,
+    pace: Option<Pace>,
+    bitrate_bps: u64,
+    persistent: bool,
+    jitter_tolerant: bool,
+) -> Verdict {
+    let (Some(q), Some(p)) = (queue_us, pace) else { return judge(loss, queue_us) };
+    let load = p.sent_bps as f64 / bitrate_bps.max(1) as f64;
+    let idle = load < IDLE_LOAD;
+    let lossy = loss >= LOSS_WITH_QUEUE;
+    let behind_ratio = if lossy { BEHIND_RATIO_WITH_LOSS } else { BEHIND_RATIO };
+    let behind = !idle && !p.silence && p.ratio() < behind_ratio;
+    if q >= QUEUE_ALONE_US || (q >= QUEUE_HIGH_US && lossy) {
+        // coda alta: congestione solo se il collegamento non consegna quanto spediamo, o se la coda resta alta senza
+        // blocchi mentre spediamo davvero
+        let strict = !jitter_tolerant && !idle && !p.silence;
+        if behind || strict || (persistent && !idle && !p.silence) {
+            return Verdict::Congested;
+        }
+        return if q >= QUEUE_LOW_US && loss >= LOSS_ALONE { Verdict::HeavyLoss } else { Verdict::Hold };
+    }
+    if q >= QUEUE_LOW_US && loss >= LOSS_ALONE {
+        return Verdict::HeavyLoss;
+    }
+    if q < QUEUE_LOW_US {
+        return Verdict::Fine;
+    }
+    // coda moderata: sul 5G è il jitter della radio; si sale se la consegna tiene il passo con un carico vero
+    let steady = !p.silence && p.ratio() >= STEADY_RATIO && load >= CLIMB_MIN_LOAD;
+    if jitter_tolerant && q < QUEUE_JITTER_US && !lossy && steady {
+        Verdict::Fine
+    } else {
+        Verdict::Hold
     }
 }
 
@@ -159,6 +298,18 @@ pub struct RateController {
     last_verdict: Verdict,
     last_rx_rate_bps: Option<u64>,
     ceiling: Option<Ceiling>,
+    /// Byte di payload spediti dall'host: (istante, totale), vedi [`RateController::note_sent`].
+    sent: VecDeque<(u64, u64)>,
+    /// Statistiche recenti: (istante sull'host, byte ricevuti dal client, byte spediti un RTT prima).
+    pace_samples: VecDeque<(u64, u64, u64)>,
+    /// Totale ricevuto dal client, senza il giro dei 32 bit del contatore.
+    rx_total: u64,
+    last_pace: Option<Pace>,
+    /// Statistiche di fila con la coda alta.
+    high_queue_streak: u32,
+    cuts: CutCounters,
+    /// Collegamento con il RTT che oscilla per conto suo (P2P diretto): vedi [`judge_paced`].
+    jitter_tolerant: bool,
 }
 
 impl RateController {
@@ -177,7 +328,105 @@ impl RateController {
             last_verdict: Verdict::Hold,
             last_rx_rate_bps: None,
             ceiling: None,
+            sent: VecDeque::new(),
+            pace_samples: VecDeque::new(),
+            rx_total: 0,
+            last_pace: None,
+            high_queue_streak: 0,
+            cuts: CutCounters::default(),
+            jitter_tolerant: false,
         }
+    }
+
+    /// L'host ha consegnato al trasporto `total_bytes` byte di payload video dall'inizio (contatore cumulativo, come
+    /// `rx_bytes` del client: dati, parità e ritrasmissioni). Va chiamata dopo ogni frame e ogni ritrasmissione: abilita
+    /// il confronto fra spedito e consegnato (vedi [`judge_paced`]).
+    pub fn note_sent(&mut self, now_us: u64, total_bytes: u64) {
+        if self.sent.back().is_some_and(|&(_, b)| b == total_bytes) {
+            return;
+        }
+        self.sent.push_back((now_us, total_bytes));
+        while self.sent.len() > 2 && self.sent[1].0 + PACE_WINDOW_US + 2_000_000 < now_us {
+            self.sent.pop_front();
+        }
+    }
+
+    /// Byte spediti fino all'istante `t_us` (0 prima del primo invio).
+    fn sent_at(&self, t_us: u64) -> u64 {
+        self.sent.iter().take_while(|&&(t, _)| t <= t_us).last().map_or(0, |&(_, b)| b)
+    }
+
+    /// Il collegamento ha un RTT che oscilla per conto suo (P2P diretto, cioè 5G o un altro Wi-Fi): la coda alta da sola
+    /// non basta per scendere e si può salire con una coda moderata (vedi [`judge_paced`]).
+    pub fn set_jitter_tolerant(&mut self, tolerant: bool) {
+        self.jitter_tolerant = tolerant;
+    }
+
+    /// L'ultimo keyframe non sta nella coda di invio: è grande `key_bytes` e la coda ne regge `queue_limit_bytes`.
+    /// Ogni keyframe farebbe ripartire uno svuotamento, che ne chiede un altro: si scende subito al bitrate con cui
+    /// un keyframe occupa al massimo [`KEY_QUEUE_SHARE`] della coda (i keyframe crescono con il bitrate). Vale anche
+    /// nei primi secondi dopo il ritorno e per gli svuotamenti che non abbassano il bitrate. Restituisce `true` se il
+    /// bitrate è sceso.
+    pub fn on_oversized_keyframe(&mut self, now_us: u64, key_bytes: usize, queue_limit_bytes: usize) -> bool {
+        if key_bytes == 0 || (key_bytes as f64) <= queue_limit_bytes as f64 * KEY_QUEUE_SHARE {
+            return false;
+        }
+        let factor = queue_limit_bytes as f64 * KEY_QUEUE_SHARE / key_bytes as f64;
+        let next = ((self.bitrate_bps as f64 * factor) as u64).max(self.cfg.min_bps).min(self.bitrate_bps);
+        if next >= self.bitrate_bps {
+            return false;
+        }
+        self.phase = Phase::Steady;
+        self.decreases += 1;
+        self.cuts.drain += 1;
+        let probe_every_us =
+            self.ceiling.map_or(CEILING_PROBE_EVERY_US, |c| (c.probe_every_us * 2).min(CEILING_PROBE_MAX_US));
+        self.ceiling = Some(Ceiling { bps: next, last_move_us: now_us, last_congestion_us: now_us, probe_every_us });
+        self.bitrate_bps = next;
+        self.last_decrease_us = Some(now_us);
+        true
+    }
+
+    /// Riduzioni del bitrate per motivo e falsi allarmi ignorati (per il log).
+    pub fn cut_counters(&self) -> CutCounters {
+        self.cuts
+    }
+
+    /// Ultimo confronto fra spedito e consegnato, se c'è.
+    pub fn last_pace(&self) -> Option<Pace> {
+        self.last_pace
+    }
+
+    /// Aggiorna il confronto con una statistica arrivata a `now_us` (`rx_delta` byte nuovi, RTT recente `rtt_us`).
+    fn update_pace(&mut self, now_us: u64, rx_delta: u32, rtt_us: u32) {
+        if self.sent.is_empty() {
+            return;
+        }
+        self.rx_total = self.rx_total.saturating_add(u64::from(rx_delta));
+        // i byte ricevuti adesso sono partiti circa un RTT fa. Il RTT recente, code comprese: il confronto misura la
+        // portata (quanto passa), il ritardo lo misurano già i ping (la coda) e lo svuotamento della coda dell'host. Con
+        // il RTT di base gli episodi di ritardo della radio sul 5G sembrerebbero banda che manca.
+        let lag = u64::from(rtt_us).min(1_000_000);
+        let sent = self.sent_at(now_us.saturating_sub(lag));
+        self.pace_samples.push_back((now_us, self.rx_total, sent));
+        while self.pace_samples.len() > 2 && now_us.saturating_sub(self.pace_samples[1].0) >= PACE_WINDOW_US {
+            self.pace_samples.pop_front();
+        }
+        let &(t0, rx0, sent0) = self.pace_samples.front().expect("appena aggiunto");
+        let dt = now_us.saturating_sub(t0);
+        if dt < PACE_MIN_WINDOW_US {
+            self.last_pace = None;
+            return;
+        }
+        let silence = self.pace_samples.iter().zip(self.pace_samples.iter().skip(1)).any(|(a, b)| {
+            let out = b.2.saturating_sub(a.2);
+            out >= SILENCE_MIN_BYTES && (b.1.saturating_sub(a.1) as f64) < out as f64 * SILENCE_RATIO
+        });
+        self.last_pace = Some(Pace {
+            sent_bps: sent.saturating_sub(sent0) * 8 * 1_000_000 / dt,
+            rx_bps: self.rx_total.saturating_sub(rx0) * 8 * 1_000_000 / dt,
+            silence,
+        });
     }
 
     /// Bitrate che l'encoder dovrebbe usare adesso (bit/s).
@@ -242,6 +491,7 @@ impl RateController {
                 ((self.bitrate_bps as f64 * STALL_DECREASE_FACTOR) as u64).max(self.cfg.min_bps).min(self.bitrate_bps);
             if next < self.bitrate_bps {
                 self.decreases += 1;
+                self.cuts.drain += 1;
             }
             let ceiling = ((self.bitrate_bps as f64 * STALL_CEILING_FACTOR) as u64).max(next).min(self.cfg.max_bps);
             let probe_every_us =
@@ -263,6 +513,7 @@ impl RateController {
         let dt = now_us.saturating_sub(prev.at_us);
         self.last_rx_rate_bps =
             (dt >= MIN_RATE_WINDOW_US).then(|| u64::from(cur.bytes.wrapping_sub(prev.bytes)) * 8 * 1_000_000 / dt);
+        self.update_pace(now_us, cur.bytes.wrapping_sub(prev.bytes), s.rtt_us);
         Verdict::Hold
     }
 
@@ -275,18 +526,30 @@ impl RateController {
         let dt = now_us.saturating_sub(prev.at_us);
         self.last_rx_rate_bps =
             (dt >= MIN_RATE_WINDOW_US).then(|| u64::from(cur.bytes.wrapping_sub(prev.bytes)) * 8 * 1_000_000 / dt);
+        self.update_pace(now_us, cur.bytes.wrapping_sub(prev.bytes), s.rtt_us);
         let queue = (s.queue_delay_us != QUEUE_DELAY_UNKNOWN).then_some(s.queue_delay_us);
         let total = ok.saturating_add(lost);
+        let loss = if total == 0 { 0.0 } else { f64::from(lost) / f64::from(total) };
+        let high = queue.is_some_and(|q| q >= QUEUE_ALONE_US || (q >= QUEUE_HIGH_US && loss >= LOSS_WITH_QUEUE));
+        self.high_queue_streak = if high { self.high_queue_streak.saturating_add(1) } else { 0 };
+        let persistent = self.high_queue_streak >= PERSISTENT_QUEUE_WINDOWS;
         let v = if total < MIN_FRAMES {
-            // finestra troppo povera di frame, ma una coda altissima conta lo stesso
-            if queue.is_some_and(|q| q >= QUEUE_ALONE_US) {
-                Verdict::Congested
-            } else {
-                Verdict::Hold
+            // finestra troppo povera di frame (schermo fermo o quasi): una coda altissima conta lo stesso, ma con il
+            // confronto solo se il collegamento non consegna quanto si spedisce
+            match (queue, self.last_pace) {
+                (Some(q), Some(p)) if q >= QUEUE_ALONE_US => {
+                    judge_paced(0.0, Some(q), Some(p), self.bitrate_bps, persistent, self.jitter_tolerant)
+                        .congestion_or_hold()
+                }
+                (Some(q), None) if q >= QUEUE_ALONE_US => Verdict::Congested,
+                _ => Verdict::Hold,
             }
         } else {
-            judge(f64::from(lost) / f64::from(total), queue)
+            judge_paced(loss, queue, self.last_pace, self.bitrate_bps, persistent, self.jitter_tolerant)
         };
+        if high && v != Verdict::Congested {
+            self.cuts.spared += 1;
+        }
         self.apply(now_us, v)
     }
 
@@ -300,7 +563,17 @@ impl RateController {
                     // con la coda a dimostrare che il collegamento è saturo, la velocità di consegna è la sua capacità:
                     // si scende a poco meno di quella (ma al massimo della metà in un colpo, se la misura fosse
                     // sporca); senza, o per perdite pesanti, di un passo fisso
-                    let rx = if v == Verdict::Congested { self.last_rx_rate_bps } else { None };
+                    // con il confronto, la velocità di consegna di tutta la finestra (quella degli ultimi 200 ms, in
+                    // un blocco della radio o a schermo fermo, è quasi zero e porterebbe il bitrate al minimo)
+                    let rx = if v == Verdict::Congested {
+                        if self.jitter_tolerant {
+                            self.last_pace.map(|p| p.rx_bps).or(self.last_rx_rate_bps)
+                        } else {
+                            self.last_rx_rate_bps
+                        }
+                    } else {
+                        None
+                    };
                     let target = match rx {
                         Some(r) => {
                             ((r as f64 * RX_RATE_FACTOR) as u64).max((self.bitrate_bps as f64 * MAX_CUT_FACTOR) as u64)
@@ -310,6 +583,11 @@ impl RateController {
                     let next = target.min(self.bitrate_bps).max(self.cfg.min_bps);
                     if next < self.bitrate_bps {
                         self.decreases += 1;
+                        if v == Verdict::Congested {
+                            self.cuts.congestion += 1;
+                        } else {
+                            self.cuts.heavy_loss += 1;
+                        }
                     }
                     if v == Verdict::Congested {
                         let bps = rx.map_or((self.bitrate_bps as f64 * CEILING_FACTOR) as u64, |r| {
@@ -684,5 +962,163 @@ mod tests {
         assert_eq!(c.max_bps(), 32_000_000, "mai oltre il massimo iniziale");
         c.set_max_bps(1);
         assert_eq!(c.max_bps(), 3_000_000, "mai sotto il minimo");
+    }
+
+    /// Come `Feeder`, ma l'host dice anche quanto ha spedito (dalla 1.6.2): ogni 200 ms `sent_bps` spediti e `rx_bps`
+    /// consegnati, 6 frame.
+    struct PacedFeeder {
+        t: u64,
+        ok: u32,
+        rx: u32,
+        sent: u64,
+    }
+    impl PacedFeeder {
+        fn new() -> Self {
+            PacedFeeder { t: 0, ok: 0, rx: 0, sent: 0 }
+        }
+        fn feed(&mut self, c: &mut RateController, queue_us: u32, sent_bps: u64, rx_bps: u64) -> Verdict {
+            for k in 1..=4 {
+                // invii distribuiti nella finestra
+                c.note_sent(self.t + k * 50_000, self.sent + sent_bps / 8 / 20 * k);
+            }
+            self.t += 200_000;
+            self.sent += sent_bps / 8 / 5;
+            self.ok += 6;
+            self.rx = self.rx.wrapping_add((rx_bps / 8 / 5) as u32);
+            let s = Stats {
+                rx_bytes: self.rx,
+                frames_ok: self.ok,
+                frames_lost: 0,
+                frames_fec: 0,
+                queue_delay_us: queue_us,
+                rtt_us: 20_000,
+            };
+            c.on_stats(self.t, &s)
+        }
+    }
+
+    fn paced(start: u64) -> RateController {
+        let mut c = RateController::new(RateConfig { start_bps: start, min_bps: 1_000_000, max_bps: 20_000_000 });
+        c.phase = Phase::Steady;
+        c.set_jitter_tolerant(true);
+        c
+    }
+
+    #[test]
+    fn jitter_alarms_with_delivery_at_pace_do_not_cut() {
+        // 5G della 1.6.1: la coda salta oltre 60 ms una statistica ogni tanto, ma il collegamento consegna tutto
+        let mut c = paced(8_000_000);
+        let mut f = PacedFeeder::new();
+        // nei primi 0,8 s il confronto non c'è ancora e valgono le regole di prima
+        for _ in 0..5 {
+            f.feed(&mut c, 20_000, 8_000_000, 8_000_000);
+        }
+        for i in 0..60 {
+            let q = if i % 4 == 0 { 90_000 } else { 20_000 };
+            f.feed(&mut c, q, 8_000_000, 8_000_000);
+        }
+        assert_eq!(c.decreases(), 0);
+        assert!(c.cut_counters().spared >= 10, "allarmi ignorati: {:?}", c.cut_counters());
+        assert!(c.bitrate_bps() > 8_000_000, "con la consegna al passo e coda moderata si sale: {}", c.bitrate_bps());
+    }
+
+    #[test]
+    fn a_still_screen_does_not_drag_the_rate_to_the_minimum() {
+        // schermo fermo: l'encoder non produce nulla, la coda (jitter) a tratti è alta. Prima: bitrate al minimo
+        let mut c = paced(10_000_000);
+        let mut f = PacedFeeder::new();
+        for _ in 0..10 {
+            f.feed(&mut c, 5_000, 10_000_000, 10_000_000);
+        }
+        for i in 0..50 {
+            let q = if i % 2 == 0 { 80_000 } else { 30_000 };
+            f.feed(&mut c, q, 50_000, 40_000);
+        }
+        assert!(c.bitrate_bps() >= 10_000_000, "bitrate {}", c.bitrate_bps());
+    }
+
+    #[test]
+    fn a_link_that_delivers_half_of_what_is_sent_is_congestion() {
+        let mut c = paced(10_000_000);
+        let mut f = PacedFeeder::new();
+        for _ in 0..10 {
+            f.feed(&mut c, 5_000, 10_000_000, 10_000_000);
+        }
+        let mut v = Verdict::Hold;
+        for _ in 0..8 {
+            v = f.feed(&mut c, 80_000, 10_000_000, 5_000_000);
+            if v == Verdict::Congested {
+                break;
+            }
+        }
+        assert_eq!(v, Verdict::Congested);
+        // si scende vicino alla consegna della finestra lunga, non a quella degli ultimi 200 ms
+        assert!((4_000_000..=7_500_000).contains(&c.bitrate_bps()), "bitrate {}", c.bitrate_bps());
+        assert_eq!(c.cut_counters().congestion, 1);
+    }
+
+    #[test]
+    fn a_radio_stall_is_not_congestion() {
+        let mut c = paced(10_000_000);
+        let mut f = PacedFeeder::new();
+        for _ in 0..10 {
+            f.feed(&mut c, 5_000, 10_000_000, 10_000_000);
+        }
+        // 600 ms senza consegne, coda alle stelle, poi l'arretrato arriva tutto insieme
+        for _ in 0..3 {
+            f.feed(&mut c, 400_000, 10_000_000, 0);
+        }
+        f.feed(&mut c, 300_000, 10_000_000, 40_000_000);
+        f.feed(&mut c, 100_000, 10_000_000, 10_000_000);
+        assert_eq!(c.decreases(), 0, "bitrate {}", c.bitrate_bps());
+    }
+
+    #[test]
+    fn a_queue_that_stays_high_is_congestion_even_at_pace() {
+        // poco oltre la capacità: si consegna il 95% ma la coda resta alta
+        let mut c = paced(10_000_000);
+        let mut f = PacedFeeder::new();
+        for _ in 0..10 {
+            f.feed(&mut c, 5_000, 10_000_000, 10_000_000);
+        }
+        let mut cut_after = None;
+        for i in 0..10 {
+            if f.feed(&mut c, 70_000, 10_000_000, 9_500_000) == Verdict::Congested {
+                cut_after = Some(i + 1);
+                break;
+            }
+        }
+        assert_eq!(cut_after, Some(PERSISTENT_QUEUE_WINDOWS as usize));
+        assert!(c.bitrate_bps() < 10_000_000);
+    }
+
+    #[test]
+    fn without_sent_bytes_the_old_rules_apply() {
+        // un host che non chiama `note_sent` (o una versione vecchia del banco) si comporta come prima
+        assert_eq!(judge_paced(0.0, Some(70_000), None, 5_000_000, false, true), Verdict::Congested);
+        assert_eq!(judge_paced(0.0, Some(20_000), None, 5_000_000, false, true), Verdict::Hold);
+        let p = Pace { sent_bps: 5_000_000, rx_bps: 5_000_000, silence: false };
+        assert_eq!(judge_paced(0.0, Some(70_000), Some(p), 5_000_000, false, true), Verdict::Hold);
+        assert_eq!(judge_paced(0.0, Some(20_000), Some(p), 5_000_000, false, true), Verdict::Fine);
+        assert_eq!(judge_paced(0.0, Some(70_000), Some(p), 5_000_000, true, true), Verdict::Congested);
+        // LAN e relay: la coda alta resta congestione (salvo schermo fermo e blocchi), niente salita con il jitter
+        assert_eq!(judge_paced(0.0, Some(70_000), Some(p), 5_000_000, false, false), Verdict::Congested);
+        assert_eq!(judge_paced(0.0, Some(20_000), Some(p), 5_000_000, false, false), Verdict::Hold);
+        let still = Pace { sent_bps: 100_000, rx_bps: 0, silence: false };
+        assert_eq!(judge_paced(0.0, Some(70_000), Some(still), 5_000_000, false, false), Verdict::Hold);
+        let stall = Pace { silence: true, ..p };
+        assert_eq!(judge_paced(0.0, Some(70_000), Some(stall), 5_000_000, false, false), Verdict::Hold);
+    }
+
+    #[test]
+    fn a_keyframe_bigger_than_the_queue_lowers_the_rate_at_once() {
+        let mut c = paced(19_500_000);
+        // keyframe da 487 KB con una coda da 410 KB: si scende finché un keyframe ne occupa al massimo il 60%
+        assert!(c.on_oversized_keyframe(1_000_000, 487_000, 410_000));
+        let expected = (19_500_000.0 * 410_000.0 * KEY_QUEUE_SHARE / 487_000.0) as u64;
+        assert_eq!(c.bitrate_bps(), expected);
+        assert_eq!(c.ceiling_bps(), Some(expected));
+        // un keyframe che ci sta non cambia nulla
+        assert!(!c.on_oversized_keyframe(2_000_000, 200_000, 410_000));
     }
 }

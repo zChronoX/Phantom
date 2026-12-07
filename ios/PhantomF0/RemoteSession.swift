@@ -597,12 +597,24 @@ final class RemoteSession: ObservableObject {
                     publishError("Nessun indirizzo configurato per il dispositivo")
                     return
                 }
-                let cellularOnly = withLock { pathObserver?.cellularOnlySnapshot ?? false }
+                let (cellularOnly, lanFirst) = withLock { (pathObserver?.cellularOnlySnapshot ?? false, returningToLan) }
                 let nonLan = endpoints.filter {
                     if case let .directQuic(_, isLan) = $0.target { return !isLan }
                     return true
                 }
-                candidates = (cellularOnly && !nonLan.isEmpty) ? nonLan : endpoints
+                if cellularOnly && !nonLan.isEmpty {
+                    candidates = nonLan
+                } else if lanFirst {
+                    // ritorno in LAN: la LAN appena risultata raggiungibile va provata per prima (in una sessione partita in
+                    // 5G è in fondo alla lista, dopo il P2P, e ci si sarebbe ricollegati di nuovo in P2P)
+                    let lan = endpoints.filter {
+                        if case let .directQuic(_, isLan) = $0.target { return isLan }
+                        return false
+                    }
+                    candidates = lan + nonLan
+                } else {
+                    candidates = endpoints
+                }
                 bindAddr = "0.0.0.0:0"
                 certDer = certificateDer
                 authToken = token

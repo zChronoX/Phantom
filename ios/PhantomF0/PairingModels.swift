@@ -199,10 +199,13 @@ enum EndpointCandidateSelector {
             appendDirect(remote, label: "Remoto", isLan: false, timeoutMs: 5_000)
         }
 
-        // Se in 5G non esistono candidati P2P/remoti, mantieni comunque la LAN come ripiego
-        if out.isEmpty {
-            appendDirect(discoveredLan, label: "LAN (trovato)", isLan: true, timeoutMs: 5_000)
-            appendDirect(device.lanAddress, label: "LAN", isLan: true, timeoutMs: 5_000)
+        // In 5G le LAN vanno in fondo: la sessione non le prova finché l'iPhone è solo su rete cellulare, ma le usa per
+        // tornare in LAN rientrando a casa. Prima non c'erano proprio, e una sessione partita in 5G restava in P2P anche
+        // a casa («non c'è un indirizzo LAN salvato» nel diario della 1.6.1, anche con l'indirizzo salvato). Se non
+        // esistono candidati P2P/remoti, la LAN resta comunque l'unico ripiego.
+        if cellularOnly || out.isEmpty {
+            appendDirect(discoveredLan, label: "LAN (trovato)", isLan: true, timeoutMs: out.isEmpty ? 5_000 : 2_000)
+            appendDirect(device.lanAddress, label: "LAN", isLan: true, timeoutMs: out.isEmpty ? 5_000 : 2_000)
         }
         return out
     }
