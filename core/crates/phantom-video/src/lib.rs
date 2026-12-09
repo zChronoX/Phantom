@@ -562,7 +562,7 @@ impl VideoReceiver {
     /// Tempo entro cui ci si aspetta la risposta a una richiesta di ritrasmissione (µs): l'intervallo fra due richieste
     /// (almeno 1,5 RTT) più un margine.
     fn recovery_us(&self) -> u64 {
-        self.cfg.nack_retry_us.max(self.rtt_us.saturating_mul(3) / 2) + RECOVERY_MARGIN_US
+        self.cfg.nack_retry_us.max(self.rtt_us.saturating_mul(3) / 2).saturating_add(RECOVERY_MARGIN_US)
     }
 
     /// Età massima di un frame incompleto (µs): quella delle impostazioni, ma sempre abbastanza per tutte le richieste
@@ -570,7 +570,11 @@ impl VideoReceiver {
     fn max_total_us(&self) -> u64 {
         self.cfg
             .max_frame_total_us
-            .max(u64::from(self.cfg.max_nacks) * self.recovery_us() + self.cfg.max_frame_age_us)
+            .max(
+                u64::from(self.cfg.max_nacks)
+                    .saturating_mul(self.recovery_us())
+                    .saturating_add(self.cfg.max_frame_age_us),
+            )
             .min(MAX_FRAME_WAIT_US)
     }
 
@@ -1150,6 +1154,22 @@ mod tests {
             outs.iter().any(|o| matches!(o, Output::Nack { frame_id: 1, missing } if missing.is_empty())),
             "un frame perso per intero si richiede con NACK vuoto"
         );
+    }
+
+    /// RTT assurdo (valore corrotto o di prova): le scadenze calcolate dal RTT non devono andare in overflow (la CI in
+    /// debug della 1.7.0 si fermava con «attempt to multiply with overflow» in `max_total_us`).
+    #[test]
+    fn an_absurd_rtt_does_not_overflow_the_deadlines() {
+        let mut tx = VideoSender::new(1, 1000, 0, 8);
+        let mut rx = VideoReceiver::new(ReceiverConfig::default());
+        rx.set_rtt_us(u64::MAX);
+        let d0 = frame(0, true, 2_000).0;
+        let dg = tx.send_frame(&encoded(0, true, &d0));
+        feed(&mut rx, 0, &dg[0]);
+        for t in [1_000u64, 100_000, 1_000_000, u64::MAX / 2] {
+            rx.note_other(t);
+            rx.poll(t);
+        }
     }
 
     /// 5G con 100 ms di RTT: un frammento perso si chiede di nuovo e la risposta arriva dopo più di 60 ms. Prima il
