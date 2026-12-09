@@ -2,6 +2,68 @@
 
 Le note di ogni release vengono prese da qui dalla CI (sezione `## [x.y.z]` che corrisponde al tag `vx.y.z`).
 
+## [1.7.0] - 2026-12-09
+
+Il punto di svolta deciso dopo i test della 1.6.2 e misurato con la prova di rete della 1.6.3. Il 09/12 a casa, via
+5G, la prova ha consegnato **22,6 Mbit/s**, mentre il video nella stessa sessione stava a 1–3 Mbit/s con **circa 55
+keyframe al minuto**. Le cause trovate sono tre: frame dati per persi prima che una ritrasmissione potesse arrivare;
+frame già codificati buttati quando la coda era piena; un controllo del bitrate che in P2P trovava molte ragioni per
+scendere e quasi nessuna per salire. La 1.7.0 interviene su tutte e tre.
+
+### Meno keyframe
+- **Un frammento perso non diventa più un keyframe se la ritrasmissione può ancora arrivare**: l'iPhone dava per perso
+  un frame senza frammenti nuovi da 60 ms, meno di un RTT del 5G (50–150 ms), quindi nessuna ritrasmissione arrivava in
+  tempo e ogni perdita non coperta dalla parità chiedeva un keyframe. Ora, dopo una richiesta di ritrasmissione, si
+  aspetta la risposta (1,5 RTT più un margine, fino a tre volte). Sul banco con la traccia vera del 5G: richieste di
+  keyframe da 32 a 3–6 ogni due minuti, frame consegnati dall'84% al 94%.
+- **Encoder alimentato dalla GPU** (modalità Root, Shizuku e Standard): il display virtuale disegna in una texture e
+  l'immagine passa all'encoder solo quando la coda di invio la può prendere. Con la rete ferma lo schermo non si
+  codifica; al via libera si codifica l'immagine più recente come un frame normale. Nessun frame codificato si butta,
+  quindi non serve un keyframe per ripartire dopo un blocco (prima ogni svuotamento della coda ne costava uno). Se
+  OpenGL non parte o si rompe, la sessione torna da sola al percorso di prima. Nelle impostazioni del Redmi c'è
+  l'interruttore «Encoder alimentato dalla GPU» (acceso).
+
+### Bitrate in P2P: un solo controllo
+- **Si scende solo se il collegamento non consegna quanto si spedisce su 4 s** mentre si spedisce davvero, con un
+  segno di coda (ritardo, encoder trattenuto o perdite), oppure se la coda resta oltre 120 ms per più di un secondo.
+  Prima bastava una finestra di 1,5 s, dove il 5G oscilla fra il 65% e il 160% di consegnato.
+- **Si scende alla capacità misurata**, cioè la consegna divisa per il peso di parità e intestazioni, non all'82% della
+  consegna degli ultimi 200 ms. Il tetto che ne resta si rialza ogni 5–20 s invece che ogni 4–32 s.
+- **Si sale anche con lo schermo quasi fermo**, fino a una volta e mezza la consegna dimostrata di recente. Prima, con
+  la coda del 5G sempre fra 20 e 30 ms, per salire bisognava spedire almeno metà dell'obiettivo, e lo schermo di un
+  telefono quasi mai lo fa.
+- **Il controllo del bitrate decide anche il ritmo del trasporto**: QUIC spedisce ad almeno 2,5 volte l'obiettivo e
+  BBR resta sotto come rete di sicurezza, così non ci sono più due controlli che si inseguono. Con l'encoder alimentato
+  dalla GPU vale anche in LAN: dopo uno schermo fermo il trasporto aveva dimenticato la banda.
+- **L'encoder trattenuto per più del 20% del tempo, con il collegamento che si muove, abbassa il bitrate**: si produce
+  più di quanto passa. Durante un blocco del collegamento no.
+
+### Prova di rete
+- **Corretto un difetto che troncava la prova**: la dimensione dei pacchetti si calcolava una volta sola, e se iroh
+  cambiava percorso a metà prova ogni invio veniva rifiutato ma contato lo stesso (il 09/12, 53 s su 90 persi). Ora
+  ogni pacchetto rispetta il massimo del momento e si contano solo gli invii riusciti. Il riassunto segnala gli arrivi
+  finiti prima del tempo e il log del Redmi i pacchetti rifiutati.
+
+### Log e HUD
+- Nuova riga «Coda di invio piena (ultimi 5 s): encoder trattenuto N volte, M immagini non codificate (nessun
+  keyframe)». La riga dei tagli conta anche quelli «per encoder trattenuto».
+- «Saltati» nell'HUD comprende le immagini non codificate. «Codifica» comprende anche l'attesa con l'encoder
+  trattenuto.
+
+### Sviluppo
+- Core: `Host::encode_allowed`, `encoder_holds`, `source_gated`, `stop_encoder_gate`; `RateController::judge_p2p`,
+  `transport_rate_bps`, `proven_bps`, `overhead`, `note_encoded`, `note_hold`, `on_encoder_overload`;
+  `CutCounters::held`. `judge_paced` vale ora solo per LAN e relay; `PERSISTENT_RATIO` tolto. Video:
+  `RECOVERY_MARGIN_US`, `MAX_FRAME_WAIT_US`.
+- FFI: `PhantomHost::encode_allowed`, `stop_encoder_gate`, `net_probe_failed`; `HostCounters::encoder_holds`,
+  `frames_held`; `RateCuts::held`.
+- Android: `GlFramePump` (EGL, `SurfaceTexture`, shader OES), `VideoEncoder.create(limitInputFps)`,
+  `HostRunConfig.gpuFeed` (`-Dphantom.gpuFeed` per il worker).
+- Banco: perdite della traccia (`DeliveryOpportunities::loss_ppm`, `DeliveryTrace::loss_ppm`) e jitter dell'uplink dai
+  ping della prova (`uplink_extra_ms`); scenari con l'encoder trattenuto (`gated`); contatori di frame persi, richieste
+  di keyframe e quota di saltati.
+- I file `phantom-*.diff` e i messaggi di commit finiti per errore nel repo con la 1.6.3 sono tolti e ignorati.
+
 ## [1.6.3] - 2026-12-08
 
 Versione «di misura» prima della 1.7.0. I test della 1.6.2 in auto (07/12) hanno mostrato latenza molto migliore

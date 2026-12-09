@@ -1,9 +1,74 @@
 # Handoff
 
 Scritto: 2026-11-20; aggiornato il 2026-11-24 con la **v1.5.0** (frammenti che seguono la MTU, stalli assorbiti dalla coda, qualità stabile con backoff delle risalite, parità adattiva, ritorno in LAN, diagnosi in un tocco, HUD compatta, silenzio e video in pausa in background, avvio automatico dell'host, limiti di QP, README). Roadmap completa nel documento di progetto «claude/PHANTOM-HANDOFF-ROADMAP.md».
-Branch: main - base `574d19f` (v1.6.2 + correzione CI del CHANGELOG, commit e tag dell'utente) + v1.6.3 consegnata come diff (vedi «Uncommitted changes»). I commit li fa l'utente: si consegna un `.diff` e un messaggio di commit, niente `format-patch`.
+Branch: main - base `03a0298` (v1.6.3, commit e tag dell'utente) + v1.7.0 consegnata come diff (vedi «Uncommitted changes»). I commit li fa l'utente: si consegna un `.diff` e un messaggio di commit, niente `format-patch`.
 Cartella sul PC: `C:\Users\Giovanni\Documents\Progetti personali\Phantom\Phantom` (spostata dall'utente).
 Archivio locale: `archive/f0-avsamplebuffer` - commit 04361a0
+
+## Esito dei test 1.6.3 (09/12, a casa) e risposta della 1.7.0 (09/12)
+
+Due diagnosi del 09/12, entrambe a casa: LAN (Wi-Fi) e P2P diretto con l'iPhone su 5G. Niente auto, niente CarPlay.
+- **LAN**: prova di rete perfetta (24,0 Mbit/s consegnati, 0 persi, ritardo in più p95 4 ms). Video a 16 Mbit/s con
+  latenza 89 ms, di cui **codifica 70 ms** (864×1920@60), e uno svuotamento ogni 1,5–3 minuti.
+- **5G a casa**: la prova ha consegnato **22,6 Mbit/s** per 37 s (ritardo in più p50 27 / p95 100 ms, un blocco di
+  1 s con circa 2670 pacchetti persi, buchi da 60 ms o più circa 13 volte al minuto). A 37 s gli arrivi si fermano per
+  un **difetto della prova**: iroh cambia percorso, il percorso nuovo accetta datagrammi più piccoli e
+  `run_net_probe` ignorava `DatagramTooLarge`. Il video nella stessa sessione restava a 1–3 Mbit/s con 3479 frame
+  saltati e **1860 keyframe in circa 35 minuti**.
+- **Banco sulla traccia** (con le perdite della traccia e il jitter dell'uplink, aggiunti nella 1.7.0) con la 1.6.3:
+  35 keyframe e 32 richieste di keyframe in 2 minuti, l'84% dei frame consegnati. La catena principale era: frammento
+  perso → il client dà il frame per perso dopo 60 ms senza frammenti nuovi (meno di un RTT del 5G, quindi nessuna
+  ritrasmissione arriva in tempo) → keyframe. Il bitrate sul banco resta più alto che sul telefono (9–13 contro
+  1–3 Mbit/s): il banco non modella il BBR vero di `noq` né i cambi di percorso.
+
+Risposta della 1.7.0 (decisa con l'utente l'08/12 e misurata sul banco con la traccia vera):
+- **Ricevitore** (`phantom-video`): dopo una richiesta di ritrasmissione si aspetta la risposta (`recovery_us` = max(8
+  ms, 1,5 RTT) + `RECOVERY_MARGIN_US`; età massima almeno `max_nacks` giri, al massimo `MAX_FRAME_WAIT_US` 900 ms).
+  Sulla traccia: richieste di keyframe da 32 a 3–6, frame consegnati dall'84% al 94%.
+- **Encoder alimentato dalla GPU** (Android, `GlFramePump`): display virtuale → `SurfaceTexture` → OpenGL ES 2 (shader
+  OES) → superficie EGL dell'encoder (`EGL_RECORDABLE_ANDROID`, `eglPresentationTimeANDROID` con l'istante di cattura).
+  Si disegna solo se `PhantomHost.encodeAllowed(conn, now, fresh)` lo consente (core: `Host::encode_allowed`, coda di
+  invio oltre `HOLD_WINDOW_MS` = 150 ms di obiettivo, almeno 48 KB, ripresa sotto la metà) e non più spesso
+  dell'fps dell'encoder; al via libera si disegna l'immagine più recente. Il primo via libera apre `RAMP_GRACE_US` di
+  tolleranza (prima, in LAN, il primo secondo portava l'obiettivo da 12 a 6,6 Mbit/s). Con l'encoder trattenuto
+  `plan_frame` non salta più frame per la coda lunga (solo dopo un trabocco del trasporto). Ripiego: se OpenGL non
+  parte o si rompe → `stop_encoder_gate` e percorso di prima; l'encoder senza GPU si crea con `KEY_MAX_FPS_TO_ENCODER`,
+  con la GPU no (`limitInputFps`). Interruttore «Encoder alimentato dalla GPU» (`gpuFeed`, `-Dphantom.gpuFeed`).
+- **Controllo unico in P2P diretto** (`rate.rs`, `judge_p2p`, `apply_p2p`): finestra lunga di 4 s
+  (`LONG_PACE_WINDOW_US`) per il confronto spedito/consegnato; si scende solo con consegnato < 85% (93% con perdite),
+  carico ≥ 30% e un segno di coda (coda ≥ 35 ms, encoder trattenuto da meno di 2 s o perdite ≥ 4%), oppure con la
+  coda ≥ 120 ms per 5 statistiche di fila; la discesa va a 0,9 × la capacità misurata (consegna / `overhead`, cioè
+  spedito/codificato), al massimo al 60% in un colpo; tetto con sonde ogni 5–20 s, dimenticato dopo 45 s. Si sale
+  (+2,5% a statistica) con coda < 35 ms e nessun segno contrario, fino a 1,5 × la consegna dimostrata
+  (`proven_bps`: min(consegnato, spedito) su 2 s, massimo su 20 s) o al bitrate di partenza. LAN e relay come prima
+  (`judge_paced` senza il ramo P2P), più: niente salite con l'encoder trattenuto da poco.
+- **Encoder trattenuto come segno di banda che manca**: con l'encoder trattenuto lo spedito non supera mai il
+  consegnato. Se nell'ultima finestra di 2 s l'encoder è stato trattenuto per ≥ 20% del tempo, fuori dalla
+  tolleranza iniziale e senza un blocco della coda (`queue_stalled`), `RateController::on_encoder_overload` scende
+  come per una congestione (al massimo una volta per finestra; contatore `CutCounters::held`).
+- **Trasporto**: `RateController::transport_rate_bps` = max(2,5 × obiettivo × overhead, 1,25 × consegna dimostrata,
+  2 Mbit/s) come minimo di ritmo e finestra (`set_ramp_floor`) in P2P sempre e in LAN quando l'encoder è trattenuto
+  (rinnovato a ogni frame e a ogni via libera).
+- **Prova di rete**: padding ricalcolato a ogni giro sul massimo del momento, numerati solo gli invii riusciti, contatore
+  `net_probe_failed` (log), riga «Arrivi finiti a X s su 90 s» nel riassunto.
+- **Banco**: `DeliveryOpportunities::loss_ppm` (perdite della traccia, quelle dei blocchi ridistribuite sugli
+  intervalli vuoti), ritorno con il jitter dell'uplink ricavato dai ping (`DeliveryTrace::uplink_extra_ms`: p50 19 ms,
+  p90 33 ms sulla traccia del 09/12), `Scenario::gated`, scenari `wifi`, `wifi-vecchio`, `lan-stretta` per
+  `transport_timeline`, nuovi campi del report (persi, richieste di keyframe, quota di saltati). Traccia del 09/12 nel
+  progetto: `claude/tracce/traccia-5g-casa-20261209.txt`.
+- **LTR rimandato**: il banco mostra che le perdite costavano keyframe per il timeout del ricevitore, ora corretto; LTR
+  richiede di verificare sul decoder di VideoToolbox frame che saltano riferimenti, cosa che qui non si può fare. Si
+  rivaluta se i keyframe per perdite restano sopra il criterio nei test della 1.7.0.
+
+Numeri del banco (1.7.0, media di 3 corse): traccia 5G del 09/12 12,5 Mbit/s, 8 keyframe e 6 richieste in 2 minuti
+(1.6.3: 9,6, 35 e 32), 1,5% di saltati; Wi-Fi con powerline 15,0 Mbit/s, latenza p50 10 ms; con schermo da telefono
+14,5 Mbit/s; LAN stretta (12 Mbit/s) 9,3 Mbit/s. La latenza p95 sul banco è più alta (traccia 234 ms contro 126):
+prima i frame lenti si buttavano e non entravano nella statistica (84% consegnati), ora arrivano (94%).
+
+Da fare nei test della 1.7.0: **in auto su 5G** (anche una prova di rete in movimento) e in LAN; righe «Encoder
+alimentato dalla GPU…» e «Coda di invio piena…» nel log del Redmi; keyframe al minuto, saltati, bitrate e latenza
+dell'HUD; se il video è strano (nero, capovolto, a scatti), spegnere l'interruttore GPU e riprovare per confronto.
+Audio con CarPlay ancora da provare (1.6.3).
 
 ## Esito dei test 1.6.2 (07/12, in auto) e risposta della 1.6.3 (08/12)
 
@@ -493,6 +558,13 @@ Atteso: cinque blocchi, ognuno con «Tutti i test superati» (l'ultimo è
 «sessione (apertura e chiusura)»).
 
 ## Uncommitted changes
+
+**v1.7.0** (base: commit `03a0298` = v1.6.3). Consegnata come `phantom-v1.7.0.diff` + messaggio di commit, preparata nel
+container. Verifiche: suite completa del core (test nuovi: `encoder_gate`, `rate::tests` per il P2P,
+`a_retransmission_slower_than_60_ms_still_saves_the_frame`), clippy, fmt, doc; binding rigenerati; Kotlin compilato
+con `kotlinc` contro `android.jar` e 34 test JVM; controllo sintattico di Swift. `GlFramePump` compila ma non è mai
+stato eseguito su un telefono: la verifica vera è il primo test sul Redmi (c'è il ripiego automatico e l'interruttore).
+Toglie dal repo i quattro file `phantom-*.diff`/messaggi committati per errore con la 1.6.3 e li ignora.
 
 **v1.6.3** (base: commit `574d19f` = v1.6.2 + correzione CI). Consegnata come `phantom-v1.6.3.diff` + messaggio di
 commit, preparata dal clone del container con il PC spento. Verifiche nel container come per la 1.6.2 (vedi sotto),

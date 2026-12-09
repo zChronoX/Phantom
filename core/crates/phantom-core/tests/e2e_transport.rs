@@ -43,6 +43,9 @@ struct Scenario {
     /// Contenuto come lo schermo di un telefono: a tratti fermo (l'encoder con input da Surface non produce frame),
     /// a tratti con piccoli cambiamenti, a tratti in movimento. `false`: l'encoder riempie sempre il bitrate obiettivo.
     phone_content: bool,
+    /// Encoder trattenuto alla sorgente con la coda piena (`Host::encode_allowed`, pipeline GPU dalla 1.7.0); `false`:
+    /// come fino alla 1.6.3, i frame si codificano sempre e lo scarto li butta dopo.
+    gated: bool,
 }
 
 /// Stato del contenuto dello schermo (vedi `Scenario::phone_content`).
@@ -76,6 +79,12 @@ struct Outcome {
     resume_recovery_s: f64,
     /// Datagrammi video ritrasmessi su richiesta, rispetto ai primari.
     retransmit_ratio: f64,
+    /// Frame dati per persi dal client (scaduti, scartati in attesa di un keyframe esclusi).
+    lost_frames: u64,
+    /// Richieste di keyframe del client (ripetizioni comprese).
+    key_requests: u64,
+    /// Frame saltati alla sorgente o non codificati, sul totale dei frame che lo schermo ha offerto.
+    skipped_share: f64,
 }
 
 fn pct(v: &mut [f64], q: f64) -> f64 {
@@ -135,6 +144,9 @@ fn run(sc: &Scenario, seed: u64) -> Outcome {
     let mut content_until = 0u64;
     let mut last_light = 0u64;
     let mut last_ack_at = 0u64;
+    // un cambiamento dello schermo non codificato perché l'encoder era trattenuto: al via libera si codifica l'immagine
+    // più recente (la pipeline GPU dell'app ridisegna l'ultima)
+    let mut pending_refresh = false;
 
     let mut t = 0u64;
     while t < end {
@@ -177,9 +189,12 @@ fn run(sc: &Scenario, seed: u64) -> Outcome {
             next_audio += 21_333;
         }
         // minimo del trasporto, come `send_frame_via` nell'app: in P2P permanente, in LAN solo al ritorno dal background
-        if sc.p2p_floor && sc.kind != LinkKind::Lan {
+        // dalla 1.7.0 anche in LAN (con l'encoder trattenuto: dopo uno schermo fermo il trasporto aveva dimenticato la
+        // banda e la coda trattenuta abbassava il bitrate)
+        if sc.p2p_floor && (sc.kind != LinkKind::Lan || sc.gated) {
             if !host.video_paused(t) {
-                sender.set_floor(host.target_bitrate_bps() * 2, t + 2_000_000);
+                // dalla 1.7.0 il ritmo lo decide il controllo del bitrate (`transport_rate_bps`), come in `send_frame_via`
+                sender.set_floor(host.rate().transport_rate_bps(), t + 2_000_000);
             }
         } else if let Some(start) = host.resume_ramp(t) {
             if sc.use_floor && floor_for != Some(start) {
@@ -202,15 +217,22 @@ fn run(sc: &Scenario, seed: u64) -> Outcome {
         while t >= next_frame {
             let bps = host.target_bitrate_bps();
             // schermo fermo: l'encoder non produce nulla (salvo un keyframe chiesto); leggero: ~5 frame piccoli al secondo
-            let produce = match content {
+            let changed = match content {
                 Content::Moving => true,
                 Content::Light => next_frame.saturating_sub(last_light) >= 200_000,
                 Content::Still => false,
-            } || host.wants_keyframe(t);
+            };
+            let produce = changed || pending_refresh || host.wants_keyframe(t);
             if !produce {
                 next_frame += frame_us;
                 continue;
             }
+            if sc.gated && !host.encode_allowed(t, sender.queued_bytes(), sender.capacity(), sc.kind, true) {
+                pending_refresh = true;
+                next_frame += frame_us;
+                continue;
+            }
+            pending_refresh = false;
             if content == Content::Light {
                 last_light = next_frame;
             }
@@ -300,9 +322,15 @@ fn run(sc: &Scenario, seed: u64) -> Outcome {
             shown_at.push(t);
         }
         if std::env::var_os("PHANTOM_TIMELINE").is_some() && t.is_multiple_of(1_000_000) && t > 0 {
+            let cuts = host.rate_cuts();
+            let pace = host.rate().last_pace();
             println!(
-                "  t={:>3}s obiettivo {:>5.1} Mbit/s · coda vista {:>4} ms · stima trasporto {:>5.1} · finestra {:>6} B · coda {:>6} B · svuotamenti {} · saltati {} · consegnati {} · datagrammi {} ritrasmessi {} parità 1:{} · persi rete {}",
+                "  t={:>3}s tagli c{}/p{}/s{} consegnato {:>4}% · obiettivo {:>5.1} Mbit/s · coda vista {:>4} ms · stima trasporto {:>5.1} · finestra {:>6} B · coda {:>6} B · svuotamenti {} · saltati {} · consegnati {} · datagrammi {} ritrasmessi {} parità 1:{} · persi rete {}",
                 t / 1_000_000,
+                cuts.congestion,
+                cuts.heavy_loss,
+                cuts.drain,
+                pace.map_or(-1, |p| (p.ratio() * 100.0) as i64),
                 host.target_bitrate_bps() as f64 / 1e6,
                 client.queue_delay_us(t).map_or(-1, |q| (q / 1000) as i64),
                 sender.bw_estimate_bps().unwrap_or(0) as f64 / 1e6,
@@ -348,6 +376,13 @@ fn run(sc: &Scenario, seed: u64) -> Outcome {
             recoveries.iter().sum::<f64>() / recoveries.len() as f64
         },
         retransmit_ratio: host.stats().retransmitted as f64 / host.stats().datagrams.max(1) as f64,
+        lost_frames: {
+            let v = client.video_stats();
+            v.dropped_timeout + v.dropped_stale + v.dropped_overflow
+        },
+        key_requests: client.video_stats().keyframe_requests,
+        skipped_share: (host.frames_skipped() + host.encoder_holds().1) as f64
+            / (encoded + host.encoder_holds().1).max(1) as f64,
     }
 }
 
@@ -369,12 +404,15 @@ fn average(sc: &Scenario, seeds: std::ops::Range<u64>) -> Outcome {
         frozen_s: avg(&|o| o.frozen_s),
         resume_recovery_s: avg(&|o| o.resume_recovery_s),
         retransmit_ratio: avg(&|o| o.retransmit_ratio),
+        lost_frames: avg(&|o| o.lost_frames as f64).round() as u64,
+        key_requests: avg(&|o| o.key_requests as f64).round() as u64,
+        skipped_share: avg(&|o| o.skipped_share),
     }
 }
 
 fn report(name: &str, o: &Outcome) {
     println!(
-        "{name}: obiettivo medio {:.1} Mbit/s · sopra 5,5 Mbit/s {:.0}% · consegnati {}/{} · svuotamenti {} · saltati {} · keyframe {} · latenza p50 {:.0} p95 {:.0} ms · fermo {:.1} s · primo frame dopo il ritorno {:.2} s · ritrasmessi {:.0}%",
+        "{name}: obiettivo medio {:.1} Mbit/s · sopra 5,5 Mbit/s {:.0}% · consegnati {}/{} · svuotamenti {} · saltati {} · keyframe {} · latenza p50 {:.0} p95 {:.0} ms · fermo {:.1} s · primo frame dopo il ritorno {:.2} s · ritrasmessi {:.0}% · persi {} · richieste di keyframe {} · saltati {:.1}%",
         o.avg_target_bps / 1e6,
         o.share_above_720p * 100.0,
         o.frames_delivered,
@@ -387,6 +425,9 @@ fn report(name: &str, o: &Outcome) {
         o.frozen_s,
         o.resume_recovery_s,
         o.retransmit_ratio * 100.0,
+        o.lost_frames,
+        o.key_requests,
+        o.skipped_share * 100.0,
     );
 }
 
@@ -435,6 +476,7 @@ fn cellular(seconds: u64) -> Scenario {
         use_floor: true,
         p2p_floor: true,
         phone_content: false,
+        gated: true,
     }
 }
 
@@ -474,6 +516,7 @@ fn slow_relay(seconds: u64) -> Scenario {
         use_floor: true,
         p2p_floor: true,
         phone_content: false,
+        gated: true,
     }
 }
 
@@ -504,6 +547,7 @@ fn home_wifi(seconds: u64) -> Scenario {
         use_floor: true,
         p2p_floor: true,
         phone_content: false,
+        gated: true,
     }
 }
 
@@ -533,6 +577,7 @@ fn congested_lan(seconds: u64) -> Scenario {
         use_floor: true,
         p2p_floor: true,
         phone_content: false,
+        gated: true,
     }
 }
 
@@ -565,6 +610,7 @@ fn cellular_lossy(seconds: u64) -> Scenario {
         use_floor: true,
         p2p_floor: true,
         phone_content: false,
+        gated: true,
     }
 }
 
@@ -596,6 +642,7 @@ fn home_p2p(seconds: u64) -> Scenario {
         use_floor: true,
         p2p_floor: true,
         phone_content: false,
+        gated: true,
     }
 }
 
@@ -668,6 +715,7 @@ fn cellular_dec(seconds: u64) -> Scenario {
         use_floor: true,
         p2p_floor: true,
         phone_content: true,
+        gated: true,
     }
 }
 
@@ -683,16 +731,39 @@ fn from_trace(trace: &DeliveryTrace, seconds: u64) -> Scenario {
             bucket_us: trace.bucket_us,
             packet_bytes: trace.packet_bytes,
             packets: trace.buckets.iter().map(|b| b.arrived).collect(),
+            // dalla 1.7.0 anche le perdite misurate (prima la traccia nel banco non perdeva nulla)
+            loss_ppm: trace.loss_ppm(),
         })),
         ..LinkConfig::ideal()
     };
-    let back = LinkConfig { base_delay_us: half_rtt, jitter_us: 20_000, ..LinkConfig::ideal() };
+    let back = LinkConfig { base_delay_us: half_rtt, jitter_us: 8_000, ..LinkConfig::ideal() };
+    // ritorno: il jitter dell'uplink misurato dai ping della prova (dalla 1.7.0; prima 20 ms uniformi), ripetuto
+    // come la traccia
+    let extras = trace.uplink_extra_ms();
+    let period_ms = trace.duration_us() / 1000;
+    let mut back_events = Vec::new();
+    if !extras.is_empty() && period_ms > 0 {
+        let mut base = 0u64;
+        while base < seconds * 1000 {
+            for &(t, extra) in &extras {
+                let at = base + t;
+                if at >= seconds * 1000 {
+                    break;
+                }
+                back_events.push((
+                    at * 1000,
+                    LinkConfig { base_delay_us: half_rtt + u64::from(extra) * 1000, ..back.clone() },
+                ));
+            }
+            base += period_ms;
+        }
+    }
     Scenario {
         name: "traccia registrata",
         link,
         back,
         events: Vec::new(),
-        back_events: Vec::new(),
+        back_events,
         kind: LinkKind::P2pDirect,
         fps: 30,
         seconds,
@@ -703,6 +774,7 @@ fn from_trace(trace: &DeliveryTrace, seconds: u64) -> Scenario {
         use_floor: true,
         p2p_floor: true,
         phone_content: true,
+        gated: true,
     }
 }
 
@@ -767,6 +839,7 @@ fn transport_report() {
     // con `PHANTOM_TRACE=<diagnosi con la prova di rete>` anche il collegamento misurato
     if let Some(sc) = trace_from_env(120) {
         report(sc.name, &average(&sc, 1..4));
+        report("traccia registrata, encoder non trattenuto", &average(&Scenario { gated: false, ..sc }, 1..4));
     }
     for sc in [
         cellular_dec(120),
@@ -802,6 +875,9 @@ fn transport_timeline() {
         Ok("casa-p2p") => home_p2p(40),
         Ok("5g-reale") => cellular_dec(60),
         Ok("traccia") => trace_from_env(120).expect("PHANTOM_TRACE: file di diagnosi con la prova di rete"),
+        Ok("wifi") => home_wifi(40),
+        Ok("wifi-vecchio") => Scenario { gated: false, ..home_wifi(40) },
+        Ok("lan-stretta") => congested_lan(30),
         _ => cellular_with_pauses(60),
     };
     report(sc.name, &run(&sc, 1));
@@ -817,7 +893,13 @@ fn resume_on_cellular_shows_video_within_a_second() {
     report("senza minimo", &without);
     assert!(with.resume_recovery_s < 1.0, "primo frame dopo {:.2} s", with.resume_recovery_s);
     assert!(without.resume_recovery_s > 2.0 * with.resume_recovery_s, "il minimo serve davvero");
-    assert!(with.skipped * 2 < without.skipped, "meno frame saltati: {} contro {}", with.skipped, without.skipped);
+    // dalla 1.7.0 i frame non si buttano dopo l'encoder ma non si codificano: si contano nella quota dei saltati
+    assert!(
+        with.skipped_share * 2.0 < without.skipped_share,
+        "meno frame saltati: {:.1}% contro {:.1}%",
+        with.skipped_share * 100.0,
+        without.skipped_share * 100.0
+    );
     assert!(with.avg_target_bps >= 8_000_000.0, "bitrate medio {:.1} Mbit/s", with.avg_target_bps / 1e6);
 }
 

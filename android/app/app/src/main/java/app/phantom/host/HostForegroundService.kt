@@ -156,7 +156,15 @@ class HostForegroundService : Service() {
         val profile = StreamProfile.entries.firstOrNull { it.name == profileName } ?: StreamProfile.P1080_120
         val preferHevc = intent.getBooleanExtra(EXTRA_HEVC, true)
         val intraRefresh = intent.getBooleanExtra(EXTRA_INTRA_REFRESH, false)
-        return HostRunConfig(port = port, profile = profile, preferHevc = preferHevc, mode = mode, intraRefresh = intraRefresh)
+        val gpuFeed = intent.getBooleanExtra(EXTRA_GPU_FEED, true)
+        return HostRunConfig(
+            port = port,
+            profile = profile,
+            preferHevc = preferHevc,
+            mode = mode,
+            intraRefresh = intraRefresh,
+            gpuFeed = gpuFeed,
+        )
     }
 
     private fun beginForeground(useProjectionType: Boolean) {
@@ -245,6 +253,7 @@ class HostForegroundService : Service() {
                     "-Djna.boot.library.path=${shellQuote(libDir)} " +
                     "-Djna.nounpack=true " +
                     "-Dphantom.intraRefresh=${config.intraRefresh} " +
+                    "-Dphantom.gpuFeed=${config.gpuFeed} " +
                     "/system/bin --nice-name=phantom-host app.phantom.host.root.RootHostMain " +
                     "${config.port} ${config.profile.name} ${config.preferHevc} ${shellQuote(libDir)}$identityArgs 2>&1"
 
@@ -958,6 +967,7 @@ class HostForegroundService : Service() {
         const val EXTRA_PROFILE = "profile"
         const val EXTRA_HEVC = "hevc"
         const val EXTRA_INTRA_REFRESH = "intra_refresh"
+        const val EXTRA_GPU_FEED = "gpu_feed"
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_RESULT_DATA = "result_data"
 

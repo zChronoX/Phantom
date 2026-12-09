@@ -502,6 +502,7 @@ class PhantomHostSession(
             defaults.minBitrateBps.toLong(),
         )
         var currentEncoder: VideoEncoder? = null
+        var currentPump: GlFramePump? = null
         var currentCapture: AutoCloseable? = null
         var currentAudio: AudioStreamer? = null
         var host: PhantomHost? = null
@@ -522,6 +523,9 @@ class PhantomHostSession(
             val currentStep = AtomicReference(quality.current)
             val (initEncW, initEncH) = HostFormatHelpers.scaledDimensions(curSrcW, curSrcH, config.profile.maxShortSide)
 
+            // Encoder alimentato dalla GPU (dalla 1.7.0, vedi `GlFramePump`): se OpenGL non parte o si rompe a metà, per
+            // il resto della sessione si torna al display virtuale direttamente sull'encoder
+            var gpuEnabled = config.gpuFeed
             var enc = VideoEncoder.create(
                 width = initEncW,
                 height = initEncH,
@@ -529,6 +533,7 @@ class PhantomHostSession(
                 preferHevc = config.preferHevc,
                 initialBitrateBps = startBps.toInt(),
                 intraRefresh = config.intraRefresh,
+                limitInputFps = !gpuEnabled,
                 onLog = ::onLog,
             )
             currentEncoder = enc
@@ -567,6 +572,13 @@ class PhantomHostSession(
             onLog("Client connesso ($transportLabel) · ${profileRef.get()}")
 
             val encRef = AtomicReference<VideoEncoder?>(enc)
+            val pumpRef = AtomicReference<GlFramePump?>(null)
+
+            /** Keyframe: all'encoder, e con la GPU un ridisegno dell'immagine (a schermo fermo non arriverebbe nulla). */
+            fun requestKeyFrameNow() {
+                encRef.get()?.requestKeyFrame()
+                pumpRef.get()?.refresh()
+            }
             val clientActive = AtomicBoolean(true)
             val negotiatedOnce = AtomicBoolean(false)
             // iPhone in background (`PauseVideo`) o prova di rete: l'encoder è sospeso e il video non parte
@@ -596,7 +608,7 @@ class PhantomHostSession(
                     sendCounted(reply)
                 }
                 if (phantomHost.wantsKeyframe(nowUs.toULong())) {
-                    encRef.get()?.requestKeyFrame()
+                    requestKeyFrameNow()
                 }
                 if (!negotiatedOnce.get() && phantomHost.negotiated() != null) {
                     negotiatedOnce.set(true)
@@ -747,6 +759,9 @@ class PhantomHostSession(
                     // tagli del bitrate decisi dalle statistiche del client (coda e perdite) e allarmi ignorati, dalla 1.6.2
                     var loggedRateCuts = 0L
                     var loggedSpared = 0L
+                    // encoder trattenuto con la coda piena (dalla 1.7.0, con la GPU)
+                    var loggedHolds = 0uL
+                    var loggedHeldFrames = 0uL
                     var loggedFecGroup = -1
                     while (running.get() && clientActive.get() && !conn.isClosed() && !phantomHost.isClosed()) {
                         val nowMs = SystemClock.elapsedRealtime()
@@ -795,14 +810,25 @@ class PhantomHostSession(
                                 when {
                                     pausedNow && probing -> "Prova di rete in corso: video in pausa"
                                     pausedNow -> "iPhone in background: video in pausa (niente dati finché non torna)"
-                                    probeWasRunning ->
-                                        "Prova di rete finita (${phantomHost.netProbeSent()} pacchetti spediti): video ripreso"
+                                    probeWasRunning -> {
+                                        val failed = phantomHost.netProbeFailed()
+                                        val failedNote = if (failed > 0uL) ", $failed rifiutati dal trasporto" else ""
+                                        "Prova di rete finita (${phantomHost.netProbeSent()} pacchetti spediti$failedNote): video ripreso"
+                                    }
                                     else -> "iPhone in primo piano: video ripreso (schermo risvegliato, encoder nuovo)"
                                 },
                             )
                         }
                         if (phantomHost.wantsKeyframe(nowUs.toULong())) {
-                            activeEnc?.requestKeyFrame()
+                            requestKeyFrameNow()
+                        }
+                        // OpenGL rotto a metà sessione: si torna al percorso senza GPU (encoder e display nuovi)
+                        val pumpFailure = pumpRef.get()?.failure
+                        if (pumpFailure != null && gpuEnabled) {
+                            gpuEnabled = false
+                            phantomHost.stopEncoderGate()
+                            onLog("Encoder alimentato dalla GPU fermato da un errore (${pumpFailure.javaClass.simpleName}: ${pumpFailure.message}): torno al display virtuale sull'encoder")
+                            reconfigureRequested.set(true)
                         }
 
                         val fecGroup = phantomHost.fecGroup().toInt()
@@ -928,7 +954,9 @@ class PhantomHostSession(
                                 sendErrors = sendErrors.get().coerceIn(0L, UInt.MAX_VALUE.toLong()).toUInt(),
                                 keyframes = 0u,
                                 thermalLevel = thermal.toUByte(),
-                                framesSkipped = framesSkipped.get().coerceIn(0L, UInt.MAX_VALUE.toLong()).toUInt(),
+                                // con la GPU i frame non si buttano dopo l'encoder ma non si codificano: per l'HUD sono saltati lo stesso
+                                framesSkipped = (framesSkipped.get() + phantomHost.counters().framesHeld.toLong())
+                                    .coerceIn(0L, UInt.MAX_VALUE.toLong()).toUInt(),
                             )
                             phantomHost.hostReport(info)?.let { sendCounted(it) }
                         }
@@ -962,6 +990,20 @@ class PhantomHostSession(
                             val large = tooLarge.get()
                             // Anche gli svuotamenti senza pacchetti scartati vanno nel log: in P2P la qualità crollava
                             // (migliaia di frame saltati) senza che comparisse una sola riga.
+                            // encoder trattenuto (GPU): la coda di invio era piena e lo schermo aspettava, senza keyframe
+                            try {
+                                val c = phantomHost.counters()
+                                if (c.encoderHolds != loggedHolds) {
+                                    onLog(
+                                        "Coda di invio piena (ultimi 5 s): encoder trattenuto ${c.encoderHolds - loggedHolds} volte, " +
+                                            "${c.framesHeld - loggedHeldFrames} immagini non codificate (nessun keyframe) · " +
+                                            "bitrate ${"%.1f".format(java.util.Locale.ROOT, appliedBitrate / 1_000_000.0)} Mbps$quic",
+                                    )
+                                    loggedHolds = c.encoderHolds
+                                    loggedHeldFrames = c.framesHeld
+                                }
+                            } catch (_: Throwable) {
+                            }
                             if (overflows != loggedOverflows || errors != loggedErrors || drained != loggedDrains) {
                                 val queuedKb = try {
                                     conn.queuedSendBytes().toLong() / 1024
@@ -989,7 +1031,7 @@ class PhantomHostSession(
                                 null
                             }
                             if (cuts != null) {
-                                val statCuts = cuts.congestion.toLong() + cuts.heavyLoss.toLong()
+                                val statCuts = cuts.congestion.toLong() + cuts.heavyLoss.toLong() + cuts.held.toLong()
                                 val spared = cuts.spared.toLong()
                                 if (statCuts != loggedRateCuts) {
                                     val pace = cuts.deliveredPct?.let { pct ->
@@ -998,7 +1040,8 @@ class PhantomHostSession(
                                     } ?: ""
                                     onLog(
                                         "Bitrate ridotto dalle statistiche (ultimi 5 s): ${statCuts - loggedRateCuts} volte " +
-                                            "(in tutto ${cuts.congestion} per coda, ${cuts.heavyLoss} per perdite, ${cuts.drain} per svuotamenti) · " +
+                                            "(in tutto ${cuts.congestion} per coda, ${cuts.heavyLoss} per perdite, ${cuts.drain} per svuotamenti, " +
+                                            "${cuts.held} per encoder trattenuto) · " +
                                             "allarmi della coda ignorati ${spared - loggedSpared}, " +
                                             "svuotamenti senza taglio in tutto ${cuts.drainSpared}$pace · " +
                                             "obiettivo ${"%.1f".format(java.util.Locale.ROOT, phantomHost.targetBitrateBps().toLong() / 1_000_000.0)} Mbps",
@@ -1019,6 +1062,7 @@ class PhantomHostSession(
 
                 // Ciclo video: si riconfigura automaticamente se cambia orientamento (Portrait ↔ Landscape)
                 var firstPass = true
+                var firstGpuPass = true
                 while (running.get() && clientActive.get() && !conn.isClosed() && !phantomHost.isClosed()) {
                     if (!firstPass) {
                         val (newW, newH) = pendingSize.get()
@@ -1035,6 +1079,7 @@ class PhantomHostSession(
                             preferHevc = preferHevcNow,
                             initialBitrateBps = appliedBitrate.toInt(),
                             intraRefresh = config.intraRefresh,
+                            limitInputFps = !gpuEnabled,
                             onLog = ::onLog,
                         )
                         currentEncoder = enc
@@ -1048,7 +1093,40 @@ class PhantomHostSession(
                     firstPass = false
                     reconfigureRequested.set(false)
 
-                    val cap = captureFactory.attachSurface(enc.inputSurface, enc.actualWidth, enc.actualHeight, curSrcW, curSrcH)
+                    // Con la GPU il display virtuale disegna in una texture e l'immagine passa all'encoder solo quando la coda
+                    // di invio la può prendere (`encodeAllowed`); senza, disegna direttamente sull'encoder
+                    val pump = if (gpuEnabled) {
+                        try {
+                            GlFramePump(enc.inputSurface, enc.actualWidth, enc.actualHeight, enc.actualFps) { fresh ->
+                                phantomHost.encodeAllowed(conn, (SystemClock.elapsedRealtimeNanos() / 1_000L).toULong(), fresh)
+                            }
+                        } catch (t: Throwable) {
+                            onLog("Encoder alimentato dalla GPU non disponibile (${t.javaClass.simpleName}: ${t.message}): uso il display virtuale sull'encoder")
+                            null
+                        }
+                    } else {
+                        null
+                    }
+                    if (gpuEnabled && pump == null) {
+                        // l'encoder è stato creato senza il tetto ai frame in ingresso: lo si ricrea per il percorso di prima
+                        gpuEnabled = false
+                        phantomHost.stopEncoderGate()
+                        encRef.set(null)
+                        try {
+                            enc.release()
+                        } catch (_: Throwable) {
+                        }
+                        currentEncoder = null
+                        reconfigureRequested.set(true)
+                        continue
+                    }
+                    if (pump != null && firstGpuPass) {
+                        firstGpuPass = false
+                        onLog("Encoder alimentato dalla GPU: lo schermo si codifica solo quando la rete può portarlo (niente keyframe dopo i blocchi)")
+                    }
+                    currentPump = pump
+                    pumpRef.set(pump)
+                    val cap = captureFactory.attachSurface(pump?.inputSurface ?: enc.inputSurface, enc.actualWidth, enc.actualHeight, curSrcW, curSrcH)
                     currentCapture = cap
                     if (videoPaused.get()) {
                         // encoder nuovo (es. rotazione) mentre l'iPhone è in background: resta sospeso anche lui
@@ -1095,7 +1173,7 @@ class PhantomHostSession(
                             sendErrors.addAndGet(report.sendErrors.toLong())
                         }
                         if (report.requestKeyframe) {
-                            encRef.get()?.requestKeyFrame()
+                            requestKeyFrameNow()
                         }
                     }
 
@@ -1104,12 +1182,21 @@ class PhantomHostSession(
                     } catch (_: Throwable) {
                     }
                     currentCapture = null
+                    // prima si ferma la GPU, poi l'encoder (un disegno bloccato in attesa dell'encoder si sblocca), poi
+                    // si libera OpenGL
+                    pumpRef.set(null)
+                    pump?.stop()
                     encRef.set(null)
                     try {
                         enc.release()
                     } catch (_: Throwable) {
                     }
                     currentEncoder = null
+                    try {
+                        pump?.close()
+                    } catch (_: Throwable) {
+                    }
+                    currentPump = null
 
                     if (!reconfigureRequested.get()) {
                         break
@@ -1146,8 +1233,13 @@ class PhantomHostSession(
                 currentCapture?.close()
             } catch (_: Throwable) {
             }
+            currentPump?.stop()
             try {
                 currentEncoder?.release()
+            } catch (_: Throwable) {
+            }
+            try {
+                currentPump?.close()
             } catch (_: Throwable) {
             }
             try {

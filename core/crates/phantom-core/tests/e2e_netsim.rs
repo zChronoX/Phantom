@@ -325,8 +325,10 @@ fn fec_reduces_dependence_on_retransmission() {
 }
 
 /// 5G o relay con perdite sparse (4% dei pacchetti) e banda che basta: con la parità fissa da 10 molti frame arrivano
-/// rotti e si aspetta un keyframe; quella adattiva stringe il gruppo e ne salva di più. Media su più seed, perché qui
-/// un keyframe perso pesa molto sul risultato di una singola prova.
+/// rotti; quella adattiva stringe il gruppo e ne salva di più senza aspettare le ritrasmissioni. Media su più seed,
+/// perché qui un keyframe perso pesa molto sul risultato di una singola prova. Dalla 1.7.0 il client aspetta la
+/// risposta alle richieste di ritrasmissione invece di dare il frame per perso dopo 60 ms, quindi anche con la parità
+/// fissa si consegna quasi tutto (prima 88–90%): la parità adattiva si vede nella latenza (niente giro di NACK).
 #[test]
 fn adaptive_parity_helps_on_lossy_cellular() {
     let link = LinkConfig {
@@ -356,11 +358,12 @@ fn adaptive_parity_helps_on_lossy_cellular() {
         "parità adattiva: consegnati {:.1}% · keyframe {adaptive_keys} · p95 {adaptive_p95:.1} ms",
         adaptive * 100.0
     );
-    assert!(adaptive >= fixed + 0.08, "più frame consegnati ({:.1}% contro {:.1}%)", adaptive * 100.0, fixed * 100.0);
-    assert!(adaptive_keys < fixed_keys, "meno keyframe chiesti ({adaptive_keys} contro {fixed_keys})");
+    assert!(fixed >= 0.95, "con le ritrasmissioni anche la parità fissa consegna quasi tutto: {:.1}%", fixed * 100.0);
+    assert!(adaptive >= fixed, "più frame consegnati ({:.1}% contro {:.1}%)", adaptive * 100.0, fixed * 100.0);
+    assert!(adaptive_keys <= fixed_keys, "non più keyframe chiesti ({adaptive_keys} contro {fixed_keys})");
     assert!(
-        adaptive_p95 <= fixed_p95 + 2.0,
-        "senza peggiorare la latenza ({adaptive_p95:.1} contro {fixed_p95:.1} ms)"
+        adaptive_p95 + 10.0 <= fixed_p95,
+        "meno attese per le ritrasmissioni ({adaptive_p95:.1} contro {fixed_p95:.1} ms)"
     );
 }
 

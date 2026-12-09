@@ -84,6 +84,10 @@ pub struct DeliveryOpportunities {
     pub packet_bytes: u32,
     /// Pacchetti che passano in ogni intervallo.
     pub packets: Vec<u32>,
+    /// Probabilità di perdita (parti per milione) di un pacchetto che entra nel collegamento in ciascun intervallo
+    /// (vuota = nessuna perdita oltre a `LinkConfig::loss`). Dalla 1.7.0: le perdite misurate dalla prova, raffiche
+    /// dei blocchi comprese.
+    pub loss_ppm: Vec<u32>,
 }
 
 impl DeliveryOpportunities {
@@ -92,6 +96,15 @@ impl DeliveryOpportunities {
         let n = self.packets.len().max(1) as u64;
         u64::from(self.packets.get((bucket % n) as usize).copied().unwrap_or(0))
             * (u64::from(self.packet_bytes) + IP_UDP_OVERHEAD as u64)
+    }
+
+    /// Probabilità di perdita di un pacchetto che entra nell'intervallo assoluto `bucket`.
+    fn loss_at(&self, bucket: u64) -> f64 {
+        if self.loss_ppm.is_empty() {
+            return 0.0;
+        }
+        let n = self.loss_ppm.len() as u64;
+        f64::from(self.loss_ppm[(bucket % n) as usize]) / 1e6
     }
 
     /// Consegna media della traccia (bit/s, intestazioni IP/UDP comprese).
@@ -382,8 +395,12 @@ impl NetSim {
             now
         };
 
-        // perdita: casuale e a raffica (il pacchetto ha comunque occupato la banda)
+        // perdita: casuale e a raffica (il pacchetto ha comunque occupato la banda); con una traccia, anche quella
+        // misurata nell'intervallo in cui il pacchetto entra nel collegamento
         let mut p_loss = link.cfg.loss;
+        if let Some(tr) = &link.cfg.opportunities {
+            p_loss = p_loss.max(tr.loss_at(now / tr.bucket_us.max(1)));
+        }
         if let Some(b) = link.cfg.burst.clone() {
             // catena a due stati a tempo continuo, campionata agli istanti dei pacchetti: la probabilità di trovarsi nello
             // stato cattivo dopo `dt` ha una forma chiusa, quindi il risultato non dipende da quanti pacchetti passano
@@ -728,7 +745,8 @@ mod tests {
         let mut packets = vec![5u32; 50];
         packets.extend(std::iter::repeat_n(0, 30));
         packets.extend(std::iter::repeat_n(5, 50));
-        let tr = Arc::new(DeliveryOpportunities { bucket_us: 10_000, packet_bytes: 1172, packets });
+        let tr =
+            Arc::new(DeliveryOpportunities { bucket_us: 10_000, packet_bytes: 1172, packets, loss_ppm: Vec::new() });
         let cfg = LinkConfig {
             opportunities: Some(tr),
             queue_bytes: 1_000_000,

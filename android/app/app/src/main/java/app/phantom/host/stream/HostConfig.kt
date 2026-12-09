@@ -19,4 +19,10 @@ data class HostRunConfig(
     val mode: CaptureMode = CaptureMode.ROOT,
     /** Intra-refresh: rinfresco graduale al posto dei keyframe periodici interi (meno picchi, sperimentale). */
     val intraRefresh: Boolean = false,
+    /**
+     * Encoder alimentato dalla GPU (dalla 1.7.0): il display virtuale disegna in una texture e si passa l'immagine
+     * all'encoder solo quando la rete la può portare. Spento: come fino alla 1.6.3 (display virtuale direttamente
+     * sull'encoder). Se la GPU non parte si torna da soli al percorso di prima.
+     */
+    val gpuFeed: Boolean = true,
 )

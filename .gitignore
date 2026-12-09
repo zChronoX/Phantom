@@ -14,3 +14,9 @@ android/app/app/build/
 android/app/app/src/main/jniLibs/
 android/app/app/src/main/java/uniffi/
 android/app/local.properties
+
+# diff e messaggi di commit consegnati da Claude (si applicano e si cancellano, non si committano)
+phantom-v*.diff
+phantom-v*-messaggio.txt
+phantom-ci-*.diff
+phantom-ci-*-messaggio.txt

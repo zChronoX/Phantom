@@ -52,6 +52,7 @@ object HostLauncher {
             putExtra(HostForegroundService.EXTRA_PROFILE, profile.name)
             putExtra(HostForegroundService.EXTRA_HEVC, prefs.getBoolean(MainActivity.KEY_HEVC, true))
             putExtra(HostForegroundService.EXTRA_INTRA_REFRESH, prefs.getBoolean(MainActivity.KEY_INTRA_REFRESH, false))
+            putExtra(HostForegroundService.EXTRA_GPU_FEED, prefs.getBoolean(MainActivity.KEY_GPU_FEED, true))
         }
         context.startForegroundService(intent)
         return Outcome.STARTED

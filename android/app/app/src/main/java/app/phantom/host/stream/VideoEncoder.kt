@@ -154,6 +154,12 @@ class VideoEncoder private constructor(
             preferHevc: Boolean,
             initialBitrateBps: Int,
             intraRefresh: Boolean = false,
+            /**
+             * Tetto alla frequenza dei frame in ingresso dentro l'encoder (`KEY_MAX_FPS_TO_ENCODER`). Con l'encoder
+             * alimentato dalla GPU il ritmo lo decide [GlFramePump] e il tetto va tolto: l'encoder giudica dagli istanti
+             * dei frame, e due immagini disegnate a 16 ms di distanza ma catturate a 9 ms verrebbero scartate.
+             */
+            limitInputFps: Boolean = true,
             onLog: (String) -> Unit,
         ): VideoEncoder {
             val attempts = ArrayList<Attempt>(9)
@@ -196,6 +202,7 @@ class VideoEncoder private constructor(
                         maxLongSideOverride = attempt.maxLongSideOverride,
                         intraRefresh = attempt.intraRefresh,
                         strictOrientation = attempt.strictOrientation,
+                        limitInputFps = limitInputFps,
                         onLog = onLog,
                     )
                 } catch (t: Throwable) {
@@ -245,6 +252,7 @@ class VideoEncoder private constructor(
             maxLongSideOverride: Int?,
             intraRefresh: Boolean,
             strictOrientation: Boolean,
+            limitInputFps: Boolean,
             onLog: (String) -> Unit,
         ): VideoEncoder {
             val mime = if (codecType == VideoCodec.H265) {
@@ -279,7 +287,7 @@ class VideoEncoder private constructor(
                     setInteger(MediaFormat.KEY_FRAME_RATE, actualFps)
                     setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, KEYFRAME_INTERVAL_SEC)
                     setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    if (limitInputFps && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                         // Lo schermo del Redmi va a 120 Hz: senza tetto il display virtuale manda fino a 120 frame al
                         // secondo a un encoder configurato per 60, che ne regge ~70 a 864×1920. I frame in più si
                         // accodavano: 232 ms di «codifica» nella diagnosi del 25/11. Con il tetto la sorgente scarta

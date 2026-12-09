@@ -78,6 +78,7 @@ class MainActivity : Activity() {
     private lateinit var prof720_60Btn: TextView
     private lateinit var hevcSwitch: Switch
     private lateinit var intraSwitch: Switch
+    private lateinit var gpuSwitch: Switch
     private lateinit var autostartSwitch: Switch
     private lateinit var dozeRow: ActionRow
 
@@ -103,6 +104,7 @@ class MainActivity : Activity() {
     private var selectedProfile = StreamProfile.P1080_120
     private var preferHevc = true
     private var intraRefresh = false
+    private var gpuFeed = true
     private var autostart = false
     private var customRemoteHost = ""
     private var diagnosticsExpanded = false
@@ -171,6 +173,7 @@ class MainActivity : Activity() {
                     putExtra(HostForegroundService.EXTRA_PROFILE, selectedProfile.name)
                     putExtra(HostForegroundService.EXTRA_HEVC, preferHevc)
                     putExtra(HostForegroundService.EXTRA_INTRA_REFRESH, intraRefresh)
+                    putExtra(HostForegroundService.EXTRA_GPU_FEED, gpuFeed)
                     putExtra(HostForegroundService.EXTRA_RESULT_CODE, resultCode)
                     putExtra(HostForegroundService.EXTRA_RESULT_DATA, data)
                 }
@@ -423,6 +426,44 @@ class MainActivity : Activity() {
         intraRow.addView(intraSwitch)
         cfgCard.addView(intraRow)
 
+        // Encoder alimentato dalla GPU (dalla 1.7.0)
+        val gpuRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, px(12), 0, 0)
+        }
+        val gpuTextCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = px(12)
+            }
+        }
+        gpuTextCol.addView(
+            TextView(this).apply {
+                text = "Encoder alimentato dalla GPU"
+                textSize = 15f
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                setTextColor(theme.textPrimary)
+            },
+        )
+        gpuTextCol.addView(
+            TextView(this).apply {
+                text = "Con la rete lenta non codifica invece di buttare frame: meno keyframe e scatti. Spegnilo solo se il video si vede male"
+                textSize = 12f
+                setTextColor(theme.textSecondary)
+            },
+        )
+        gpuSwitch = Switch(this).apply {
+            isChecked = gpuFeed
+            setOnCheckedChangeListener { _, checked ->
+                gpuFeed = checked
+                savePreferences()
+            }
+        }
+        gpuRow.addView(gpuTextCol)
+        gpuRow.addView(gpuSwitch)
+        cfgCard.addView(gpuRow)
+
         // Avvio automatico all'accensione e dopo un aggiornamento
         val autoRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -592,7 +633,7 @@ class MainActivity : Activity() {
         val header = buildString {
             appendLine("Phantom $version · ${Build.MANUFACTURER} ${Build.MODEL} · Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
             appendLine("SoC: ${if (Build.VERSION.SDK_INT >= 31) Build.SOC_MODEL else Build.HARDWARE} · ABI: ${Build.SUPPORTED_ABIS.joinToString()}")
-            appendLine("Modalità: $selectedMode · profilo: ${selectedProfile.label} · HEVC: $preferHevc · intra-refresh: $intraRefresh · avvio automatico: $autostart")
+            appendLine("Modalità: $selectedMode · profilo: ${selectedProfile.label} · HEVC: $preferHevc · intra-refresh: $intraRefresh · GPU: $gpuFeed · avvio automatico: $autostart")
             appendLine("Shizuku: ${ShizukuLauncher.status().label} · Accessibilità: ${PhantomAccessibilityService.isEnabled(this@MainActivity)}")
             appendLine("Stato: ${s.statusText} · ${s.thermalLabel}")
             appendLine("----")
@@ -824,6 +865,7 @@ class MainActivity : Activity() {
                     putExtra(HostForegroundService.EXTRA_PROFILE, selectedProfile.name)
                     putExtra(HostForegroundService.EXTRA_HEVC, preferHevc)
                     putExtra(HostForegroundService.EXTRA_INTRA_REFRESH, intraRefresh)
+                    putExtra(HostForegroundService.EXTRA_GPU_FEED, gpuFeed)
                 }
                 startForegroundService(intent)
             }
@@ -859,6 +901,7 @@ class MainActivity : Activity() {
             putExtra(HostForegroundService.EXTRA_PROFILE, selectedProfile.name)
             putExtra(HostForegroundService.EXTRA_HEVC, preferHevc)
             putExtra(HostForegroundService.EXTRA_INTRA_REFRESH, intraRefresh)
+            putExtra(HostForegroundService.EXTRA_GPU_FEED, gpuFeed)
         }
         startForegroundService(intent)
     }
@@ -1093,6 +1136,7 @@ class MainActivity : Activity() {
         refreshConfigSegments(controlsEnabled)
         hevcSwitch.isEnabled = controlsEnabled
         intraSwitch.isEnabled = controlsEnabled
+        gpuSwitch.isEnabled = controlsEnabled
 
         // Diagnostica
         addrText.text = if (s.ipAddress.isNotBlank()) {
@@ -1206,6 +1250,7 @@ class MainActivity : Activity() {
         selectedProfile = StreamProfile.entries.firstOrNull { it.name == profName } ?: StreamProfile.P1080_120
         preferHevc = p.getBoolean(KEY_HEVC, true)
         intraRefresh = p.getBoolean(KEY_INTRA_REFRESH, false)
+        gpuFeed = p.getBoolean(KEY_GPU_FEED, true)
         autostart = p.getBoolean(KEY_AUTOSTART, false)
         customRemoteHost = p.getString(KEY_REMOTE_HOST, "").orEmpty().trim()
     }
@@ -1216,6 +1261,7 @@ class MainActivity : Activity() {
             .putString(KEY_PROFILE, selectedProfile.name)
             .putBoolean(KEY_HEVC, preferHevc)
             .putBoolean(KEY_INTRA_REFRESH, intraRefresh)
+            .putBoolean(KEY_GPU_FEED, gpuFeed)
             .putBoolean(KEY_AUTOSTART, autostart)
             .putString(KEY_REMOTE_HOST, customRemoteHost)
             .apply()
@@ -1318,6 +1364,7 @@ class MainActivity : Activity() {
         internal const val KEY_PROFILE = "profile"
         internal const val KEY_HEVC = "hevc"
         internal const val KEY_INTRA_REFRESH = "intra_refresh"
+        internal const val KEY_GPU_FEED = "gpu_feed"
         internal const val KEY_AUTOSTART = "autostart"
         internal const val KEY_REMOTE_HOST = "remote_host"
 

@@ -1,11 +1,16 @@
 # Stato del lavoro
 
-Ultimo aggiornamento: 2026-12-08. Branch `main`, base `574d19f` (v1.6.2) più la v1.6.3 (diff consegnato).
+Ultimo aggiornamento: 2026-12-09. Branch `main`, base `03a0298` (v1.6.3) più la v1.7.0 (diff consegnato).
 Roadmap fino alla 2.0.0: documento di progetto «claude/PHANTOM-HANDOFF-ROADMAP.md».
 Regole di lavoro in `AGENTS.md`; ripresa in `HANDOFF.md`.
 
 ## Ultime release
 
+- **v1.7.0** (2026-12-09): il punto di svolta. Meno keyframe: un frammento perso aspetta la ritrasmissione invece di
+  diventare un keyframe dopo 60 ms (meno di un RTT del 5G), e l'encoder è alimentato dalla GPU, che con la rete ferma
+  non codifica invece di buttare frame già codificati. Un solo controllo del bitrate in P2P (finestra lunga, discesa
+  alla capacità misurata, salita anche a schermo quasi fermo, ritmo del trasporto deciso da lui). Prova di rete che
+  sopravvive ai cambi di percorso. Banco con le perdite e l'uplink della traccia vera. LTR rimandato.
 - **v1.6.3** (2026-12-08): prova di rete dall'HUD (90 s a 24 Mbit/s, traccia nella diagnosi che il banco riproduce),
   audio con CarPlay che non sparisce più (niente ritocchi di velocità, ripartenza dopo gli svuotamenti automatici,
   ritardo dell'uscita nel buffer), in P2P svuotamenti e coda persistente non tagliano il bitrate se il collegamento

@@ -259,6 +259,10 @@ const MAX_TAIL_IDLE_US: u64 = 60_000;
 /// ritrasmissione e niente scadenze, perché quello che manca è fermo in rete e arriverà tutto insieme. L'audio passa
 /// ogni ~21 ms, quindi 50 ms di silenzio totale non sono normali.
 pub const LINK_SILENCE_US: u64 = 50_000;
+/// Margine oltre l'intervallo fra due richieste di ritrasmissione prima di dare per persa la risposta (µs).
+pub const RECOVERY_MARGIN_US: u64 = 15_000;
+/// Un frame incompleto non blocca mai quelli dopo per più di tanto (µs), qualunque sia il RTT.
+pub const MAX_FRAME_WAIT_US: u64 = 900_000;
 
 /// Impostazioni del lato client.
 #[derive(Clone, Debug)]
@@ -555,6 +559,21 @@ impl VideoReceiver {
         now_us.saturating_sub(since)
     }
 
+    /// Tempo entro cui ci si aspetta la risposta a una richiesta di ritrasmissione (µs): l'intervallo fra due richieste
+    /// (almeno 1,5 RTT) più un margine.
+    fn recovery_us(&self) -> u64 {
+        self.cfg.nack_retry_us.max(self.rtt_us.saturating_mul(3) / 2) + RECOVERY_MARGIN_US
+    }
+
+    /// Età massima di un frame incompleto (µs): quella delle impostazioni, ma sempre abbastanza per tutte le richieste
+    /// di ritrasmissione previste (con un RTT di 100 ms, tre giri sono già più di 400 ms).
+    fn max_total_us(&self) -> u64 {
+        self.cfg
+            .max_frame_total_us
+            .max(u64::from(self.cfg.max_nacks) * self.recovery_us() + self.cfg.max_frame_age_us)
+            .min(MAX_FRAME_WAIT_US)
+    }
+
     /// Età di un frame dal primo frammento (`first_rx_us`), senza contare l'ultimo silenzio della rete.
     fn age_of(&self, now_us: u64, first_rx_us: u64) -> u64 {
         let age = now_us.saturating_sub(first_rx_us);
@@ -849,10 +868,15 @@ impl VideoReceiver {
                     self.next_deliver = Some(next.wrapping_add(1));
                 }
                 Some(st) => {
-                    // con il collegamento muto non scade nulla: finito il blocco i frammenti arrivano tutti insieme
+                    // con il collegamento muto non scade nulla: finito il blocco i frammenti arrivano tutti insieme.
+                    // Con una ritrasmissione chiesta da poco si aspetta la risposta (dalla 1.7.0): prima il frame
+                    // scadeva dopo 60 ms senza frammenti, meno di un RTT del 5G (50–150 ms), e nessuna ritrasmissione
+                    // poteva arrivare in tempo; ogni frammento perso che la parità non copriva diventava un keyframe
                     let silent = self.link_silent(now_us);
-                    let stalled = self.idle_of(now_us, st.last_rx_us) > self.cfg.max_frame_age_us;
-                    let too_old = self.age_of(now_us, st.first_rx_us) > self.cfg.max_frame_total_us;
+                    let recovery = self.recovery_us();
+                    let awaiting_retx = st.nacks > 0 && now_us.saturating_sub(st.last_nack_us) <= recovery;
+                    let stalled = !awaiting_retx && self.idle_of(now_us, st.last_rx_us) > self.cfg.max_frame_age_us;
+                    let too_old = self.age_of(now_us, st.first_rx_us) > self.max_total_us();
                     if !silent && (stalled || too_old) {
                         self.drop_frame(next, DropReason::Timeout, out);
                         if !self.need_key {
@@ -871,7 +895,14 @@ impl VideoReceiver {
                         return;
                     }
                     let since = self.gap_since.get(&next).copied().unwrap_or(now_us);
-                    if !self.link_silent(now_us) && self.idle_of(now_us, since) > self.cfg.max_frame_age_us {
+                    // frame chiesto di nuovo per intero da poco: si aspetta la risposta (vedi sopra)
+                    let awaiting_retx = self
+                        .gap_nacks
+                        .get(&next)
+                        .is_some_and(|&(n, last)| n > 0 && now_us.saturating_sub(last) <= self.recovery_us());
+                    let too_old = self.idle_of(now_us, since) > self.max_total_us();
+                    let stalled = !awaiting_retx && self.idle_of(now_us, since) > self.cfg.max_frame_age_us;
+                    if !self.link_silent(now_us) && (stalled || too_old) {
                         self.gap_since.remove(&next);
                         self.gap_nacks.remove(&next);
                         self.stats.dropped_timeout += 1;
@@ -1121,6 +1152,55 @@ mod tests {
         );
     }
 
+    /// 5G con 100 ms di RTT: un frammento perso si chiede di nuovo e la risposta arriva dopo più di 60 ms. Prima il
+    /// frame scadeva prima della risposta e ogni perdita che la parità non copriva diventava un keyframe (dalla 1.7.0
+    /// si aspetta la ritrasmissione).
+    #[test]
+    fn a_retransmission_slower_than_60_ms_still_saves_the_frame() {
+        let mut tx = VideoSender::new(1, 1000, 0, 8);
+        let mut rx = VideoReceiver::new(ReceiverConfig::default());
+        rx.set_rtt_us(100_000);
+        let mut outs: Vec<Output> = Vec::new();
+        let d0 = frame(0, true, 2_000).0;
+        for d in tx.send_frame(&encoded(0, true, &d0)) {
+            outs.extend(feed(&mut rx, 0, &d));
+        }
+        // frame 1 da 4 frammenti: il secondo si perde
+        let d1 = frame(1, false, 3_500).0;
+        let dg = tx.send_frame(&encoded(1, false, &d1));
+        for (i, d) in dg.iter().enumerate() {
+            if i != 1 {
+                outs.extend(feed(&mut rx, 10_000 + i as u64, d));
+            }
+        }
+        // poll frequenti mentre l'audio continua ad arrivare (collegamento vivo)
+        let mut nack = None;
+        for t in (12_000..=60_000u64).step_by(2_000) {
+            rx.note_other(t);
+            for o in rx.poll(t) {
+                if let Output::Nack { frame_id: 1, missing } = &o {
+                    nack.get_or_insert(missing.clone());
+                }
+                outs.push(o);
+            }
+        }
+        assert_eq!(nack.as_deref(), Some(&[1u16][..]), "si chiede il frammento perso");
+        // la ritrasmissione arriva 100 ms dopo: il frame non è ancora scaduto
+        for t in (62_000..=110_000u64).step_by(2_000) {
+            rx.note_other(t);
+            outs.extend(rx.poll(t));
+        }
+        let mut sender_side = tx;
+        let resent = sender_side.on_nack(112_000, 1, &[1]);
+        assert_eq!(resent.len(), 1);
+        outs.extend(feed(&mut rx, 112_000, &resent[0]));
+        assert!(outs.iter().any(|o| matches!(o, Output::Frame(f) if f.frame_id == 1)), "frame 1 salvato");
+        assert!(
+            !outs.iter().any(|o| matches!(o, Output::RequestKeyframe { reason: 0, .. })),
+            "nessun keyframe chiesto per la perdita"
+        );
+    }
+
     #[test]
     fn lost_keyframe_is_requested_again_until_it_arrives() {
         // il keyframe richiesto dopo una perdita va perso a sua volta: senza ripetizione l'immagine resterebbe ferma
@@ -1140,29 +1220,38 @@ mod tests {
             outs.extend(rx.poll(now));
         }
         // l'audio continua ad arrivare: il collegamento è vivo, il frame 1 è perso davvero
-        for t in (40_000..=1_250_000u64).step_by(20_000) {
+        for t in (40_000..=1_400_000u64).step_by(20_000) {
             rx.note_other(t);
         }
-        outs.extend(rx.poll(100_000));
         let requests = |outs: &[Output]| outs.iter().filter(|o| matches!(o, Output::RequestKeyframe { .. })).count();
-        let first = requests(&outs);
-        assert!(first >= 1, "la prima richiesta c'è");
+        // il frame 1 si dà per perso dopo le richieste di ritrasmissione senza risposta (dalla 1.7.0 non prima)
+        let mut t0 = None;
+        for t in (30_000..=200_000u64).step_by(5_000) {
+            let o = rx.poll(t);
+            if o.iter().any(|o| matches!(o, Output::RequestKeyframe { reason: 0, .. })) {
+                t0 = Some(t);
+                break;
+            }
+        }
+        let t0 = t0.expect("il frame 1 è dato per perso e si chiede un keyframe");
+        assert!(t0 > 40_000, "prima si aspettano le ritrasmissioni: {t0}");
+        assert!(requests(&outs) >= 1, "la richiesta d'avvio c'è");
         // il keyframe non arriva: passano 400 ms, nessuna ripetizione; oltre i 500 ms ne parte una
         let mut later = Vec::new();
-        later.extend(rx.poll(400_000));
+        later.extend(rx.poll(t0 + 400_000));
         assert_eq!(requests(&later), 0, "troppo presto per ripetere");
-        later.extend(rx.poll(650_000));
+        later.extend(rx.poll(t0 + 550_000));
         assert_eq!(requests(&later), 1, "dopo 500 ms si richiede di nuovo");
         assert!(later.iter().any(|o| matches!(o, Output::RequestKeyframe { reason: 3, .. })), "motivo: ripetizione");
-        later.extend(rx.poll(700_000));
+        later.extend(rx.poll(t0 + 600_000));
         assert_eq!(requests(&later), 1, "e non a ogni giro");
-        later.extend(rx.poll(1_200_000));
+        later.extend(rx.poll(t0 + 1_100_000));
         assert_eq!(requests(&later), 2, "poi ogni 500 ms finché serve");
         // il keyframe finalmente arriva: si riparte e le richieste cessano
         let k = frame(9, true, 1_800).0;
         let mut got = Vec::new();
         for d in tx.send_frame(&encoded(9, true, &k)) {
-            got.extend(feed(&mut rx, 1_250_000, &d));
+            got.extend(feed(&mut rx, t0 + 1_150_000, &d));
         }
         assert!(got.iter().any(|o| matches!(o, Output::Frame(f) if f.frame_id == 9)));
         let mut after = rx.poll(2_000_000);

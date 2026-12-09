@@ -54,6 +54,17 @@ pub const STALL_LOOKBACK_US: u64 = 2_000_000;
 pub const STALL_MIN_US: u64 = 250_000;
 /// Uno svuotamento che parte entro questo tempo da un keyframe troppo grande per la coda è colpa del keyframe (µs).
 pub const OVERSIZED_KEY_WINDOW_US: u64 = 1_500_000;
+/// Con l'encoder trattenuto alla sorgente ([`Host::encode_allowed`], dalla 1.7.0) si smette di codificare quando la coda
+/// di invio contiene più di questi ms di video all'obiettivo attuale, e si riprende sotto la metà.
+pub const HOLD_WINDOW_MS: u64 = 150;
+/// Soglia minima della coda per trattenere l'encoder (byte): un keyframe piccolo non deve fermare tutto.
+pub const HOLD_MIN_BYTES: usize = 48 * 1024;
+/// Finestra in cui si guarda quanto spesso l'encoder è trattenuto (µs).
+pub const HOLD_WINDOW_US: u64 = 2_000_000;
+/// Frazione del tempo con l'encoder trattenuto, nella finestra, oltre la quale (con il collegamento che si muove) si
+/// produce più di quanto passa (vedi `RateController::on_encoder_overload`). Un keyframe trattiene l'encoder solo il
+/// tempo di spedirlo.
+pub const HOLD_OVERLOAD_SHARE: f64 = 0.2;
 
 /// Pacchetti audio in attesa sul client: coda corta per evitare accumulo di latenza.
 const MAX_PENDING_AUDIO: usize = 64;
@@ -314,6 +325,18 @@ pub struct Host {
     queue_samples: VecDeque<(u64, u64, usize)>,
     /// Svuotamenti dovuti a un blocco del collegamento (coda ferma), sul totale di [`Host::queue_drains`].
     stall_drains: u64,
+    /// L'app trattiene l'encoder alla sorgente ([`Host::encode_allowed`]): i frame codificati non si buttano più per
+    /// una coda lunga (dalla 1.7.0).
+    source_gated: bool,
+    /// L'encoder è trattenuto adesso (coda di invio oltre la soglia).
+    holding: bool,
+    /// Episodi in cui l'encoder è stato trattenuto e frame non codificati per questo.
+    holds: u64,
+    held_frames: u64,
+    /// Periodi recenti con l'encoder trattenuto: (inizio, fine; `None` se in corso).
+    hold_spans: VecDeque<(u64, Option<u64>)>,
+    /// Ultima volta che l'encoder trattenuto ha abbassato il bitrate.
+    last_overload_us: Option<u64>,
     stats: HostStats,
     rate: RateController,
     /// Dimensione del gruppo di parità secondo le perdite riportate dal client.
@@ -364,6 +387,12 @@ impl Host {
             sent_total: 0,
             queue_samples: VecDeque::new(),
             stall_drains: 0,
+            source_gated: false,
+            holding: false,
+            holds: 0,
+            held_frames: 0,
+            hold_spans: VecDeque::new(),
+            last_overload_us: None,
             stats: HostStats::default(),
             rate,
             fec: fec::AdaptiveFec::new(cfg_fec_group),
@@ -522,6 +551,7 @@ impl Host {
             self.stats.keyframes_sent += 1;
         }
         let f = EncodedFrame { frame_id, codec: self.cfg.codec, key, config: key, capture_ts_us, data };
+        self.rate.note_encoded(data.len());
         let out = self.video.send_frame(&f);
         self.stats.frames_sent += 1;
         self.stats.datagrams += out.len() as u64;
@@ -682,6 +712,100 @@ impl Host {
         self.ramp_until_us.is_some_and(|until| now_us < until)
     }
 
+    /// L'encoder può produrre un frame adesso? (dalla 1.7.0, per l'app che alimenta l'encoder da sé, con la GPU). Se
+    /// la coda di invio del trasporto contiene più di [`HOLD_WINDOW_MS`] di video all'obiettivo attuale (almeno
+    /// [`HOLD_MIN_BYTES`]) l'encoder resta fermo finché non scende sotto la metà: lo schermo non si codifica, quindi
+    /// nessun frame già codificato va buttato e nessun keyframe serve per ripartire. Al via libera l'app codifica
+    /// l'immagine più recente come un frame normale. Prima (e senza questa chiamata) i frame si codificavano sempre e lo
+    /// scarto alla sorgente li buttava dopo, ripartendo da un keyframe: nei test del 09/12 su 5G, ~55 keyframe al
+    /// minuto. Chiamarla una volta mette l'host in questa modalità per tutta la sessione: [`Host::plan_frame`] non
+    /// salta più frame per la coda lunga (solo dopo un trabocco del trasporto, che rovina frame già in coda). `fresh`
+    /// dice che si chiede per un'immagine nuova (non per riprovare la stessa): serve solo a contare le immagini
+    /// trattenute.
+    pub fn encode_allowed(
+        &mut self,
+        now_us: u64,
+        queued_bytes: usize,
+        capacity_bytes: usize,
+        link: LinkKind,
+        fresh: bool,
+    ) -> bool {
+        if self.closed.is_some() || self.negotiated.is_none() || self.video_paused(now_us) {
+            return false;
+        }
+        if !self.source_gated {
+            // primo frame della sessione: il trasporto parte da una finestra piccola e la coda dei primi secondi non
+            // dice nulla sulla rete. Come al ritorno dal background: niente tagli per [`RAMP_GRACE_US`] e un minimo
+            // di ritmo per il trasporto. Senza, in LAN il primo secondo portava l'obiettivo da 12 a 6,6 Mbit/s e ci
+            // volevano decine di secondi per risalire (banco `e2e_transport`). Con la coda trattenuta non si
+            // accumulano secondi di video come succedeva con lo scarto dopo l'encoder
+            self.source_gated = true;
+            self.ramp_until_us = Some(now_us.saturating_add(RAMP_GRACE_US));
+            self.resume_started_us = Some(now_us);
+        }
+        self.rate.set_jitter_tolerant(link == LinkKind::P2pDirect);
+        let window = (self.target_bitrate_bps() / 8).saturating_mul(HOLD_WINDOW_MS) / 1000;
+        let threshold = (window as usize).max(HOLD_MIN_BYTES).min(capacity_bytes * 2 / 5).max(1);
+        if self.holding {
+            if queued_bytes <= threshold / 2 {
+                self.holding = false;
+                if let Some(span) = self.hold_spans.back_mut() {
+                    span.1 = Some(now_us);
+                }
+            }
+        } else if queued_bytes > threshold {
+            self.holding = true;
+            self.holds += 1;
+            self.hold_spans.push_back((now_us, None));
+        }
+        if self.holding {
+            if fresh {
+                self.held_frames += 1;
+            }
+            self.rate.note_hold(now_us);
+        }
+        // la coda si guarda anche qui (con l'encoder fermo non ci sono frame da cui guardarla): serve a riconoscere un
+        // blocco del collegamento
+        self.queue_samples.push_back((now_us, self.sent_total, queued_bytes));
+        while self.queue_samples.front().is_some_and(|&(t, _, _)| now_us.saturating_sub(t) > STALL_LOOKBACK_US) {
+            self.queue_samples.pop_front();
+        }
+        let from = now_us.saturating_sub(HOLD_WINDOW_US);
+        while self.hold_spans.front().is_some_and(|&(_, end)| end.is_some_and(|e| e < from)) {
+            self.hold_spans.pop_front();
+        }
+        let held_us: u64 =
+            self.hold_spans.iter().map(|&(start, end)| end.unwrap_or(now_us).saturating_sub(start.max(from))).sum();
+        let overloaded = held_us as f64 >= HOLD_WINDOW_US as f64 * HOLD_OVERLOAD_SHARE;
+        // nei primi secondi (apertura, ritorno dal background) il trasporto sta ancora scoprendo la banda; durante un
+        // blocco del collegamento trattenere l'encoder è giusto, ma non dice nulla sulla banda
+        // una volta per finestra: la finestra deve vedere l'effetto della riduzione prima di giudicare di nuovo
+        let recent = self.last_overload_us.is_some_and(|t| now_us.saturating_sub(t) < HOLD_WINDOW_US);
+        if overloaded && !recent && !self.in_ramp(now_us) && !self.queue_stalled(now_us) {
+            self.last_overload_us = Some(now_us);
+            self.rate.on_encoder_overload(now_us);
+        }
+        !self.holding
+    }
+
+    /// Episodi in cui l'encoder è stato trattenuto per la coda di invio piena, e frame non codificati per questo.
+    pub fn encoder_holds(&self) -> (u64, u64) {
+        (self.holds, self.held_frames)
+    }
+
+    /// `true` se l'app trattiene l'encoder alla sorgente ([`Host::encode_allowed`]).
+    pub fn source_gated(&self) -> bool {
+        self.source_gated
+    }
+
+    /// L'app ha smesso di trattenere l'encoder (la pipeline GPU si è rotta e si torna al display virtuale direttamente
+    /// sull'encoder): da qui lo scarto alla sorgente torna a guardare la coda lunga, come fino alla 1.6.3.
+    pub fn stop_encoder_gate(&mut self) {
+        self.source_gated = false;
+        self.holding = false;
+        self.hold_spans.clear();
+    }
+
     /// Decide se spedire un frame appena uscito dall'encoder, guardando la coda di invio del trasporto: `queued_bytes`
     /// è quanto c'è in coda adesso, `capacity_bytes` la capacità della coda, `link` il tipo di collegamento. Va chiamata
     /// prima di [`Host::send_frame`]; dopo l'invio si chiama [`Host::frame_sent`]. Vedi [`pacing`].
@@ -706,7 +830,13 @@ impl Host {
         self.rate.set_jitter_tolerant(link == LinkKind::P2pDirect);
         self.queue_cap_bytes = capacity_bytes * 4 / 5;
         let window_ms = if self.in_ramp(now_us) { pacing::RAMP_QUEUE_WINDOW_MS } else { link.queue_window_ms() };
-        let limit = self.dropper.limit_bytes(self.target_bitrate_bps(), window_ms, capacity_bytes * 4 / 5);
+        // encoder trattenuto alla sorgente: i frame codificati si spediscono tutti (servono al decoder); lo scarto
+        // resta solo per ripartire da un keyframe dopo un trabocco del trasporto
+        let limit = if self.source_gated {
+            usize::MAX
+        } else {
+            self.dropper.limit_bytes(self.target_bitrate_bps(), window_ms, capacity_bytes * 4 / 5)
+        };
         let drains = self.dropper.drains();
         let outcome = self.dropper.decide(queued_bytes, limit, key);
         if self.dropper.drains() > drains {
@@ -2436,5 +2566,91 @@ mod net_probe {
         let hello = client.tick(0).remove(0);
         let _ = hello;
         assert!(client.request_net_probe(0).is_none(), "sessione non aperta");
+    }
+}
+
+#[cfg(test)]
+mod encoder_gate {
+    use super::*;
+
+    fn opened() -> Host {
+        let cfg = SessionConfig::default();
+        let mut client = Client::new(cfg.clone());
+        let mut host = Host::new(cfg);
+        let hello = client.tick(0).remove(0);
+        host.on_datagram(0, &hello);
+        host
+    }
+
+    /// Coda oltre [`HOLD_WINDOW_MS`] di video: l'encoder si ferma e riparte sotto la metà, senza keyframe; da quel
+    /// momento `plan_frame` non salta più frame per la coda lunga.
+    #[test]
+    fn a_full_queue_holds_the_encoder_and_frees_it_below_half() {
+        let mut host = opened();
+        let cap = 2 * 1024 * 1024;
+        let threshold = ((host.target_bitrate_bps() / 8 * HOLD_WINDOW_MS / 1000) as usize).max(HOLD_MIN_BYTES);
+        assert!(host.encode_allowed(1_000_000, 0, cap, LinkKind::Lan, true));
+        assert!(host.source_gated());
+        assert!(!host.encode_allowed(1_010_000, threshold + 1, cap, LinkKind::Lan, true), "coda piena: fermo");
+        assert!(
+            !host.encode_allowed(1_020_000, threshold * 3 / 4, cap, LinkKind::Lan, true),
+            "sotto soglia ma sopra la metà"
+        );
+        assert!(host.encode_allowed(1_030_000, threshold / 2, cap, LinkKind::Lan, true), "sotto la metà: riparte");
+        assert_eq!(host.encoder_holds(), (1, 2));
+        // la coda lunga non fa più saltare frame già codificati né chiedere keyframe
+        let plan = host.plan_frame(1_040_000, false, cap, cap, LinkKind::Lan);
+        assert!(!plan.skip && !plan.drain_started);
+        assert!(!host.send_frame(0, true, 1_040_000, &[1u8; 10_000]).is_empty(), "il primo keyframe della sessione");
+        host.frame_sent(1_040_000, true, 10_000, 0, LinkKind::Lan);
+        assert!(!host.wants_keyframe(1_100_000), "nessun keyframe per ripartire");
+        // un trabocco del trasporto rovina frame già in coda: lì si riparte ancora da un keyframe
+        host.frame_sent(1_050_000, false, 10_000, 3, LinkKind::Lan);
+        assert!(host.plan_frame(1_060_000, false, 0, cap, LinkKind::Lan).skip, "si aspetta il keyframe");
+        assert!(host.wants_keyframe(1_060_000 + SessionConfig::default().min_keyframe_gap_us));
+    }
+
+    /// Encoder trattenuto per buona parte del tempo con la coda che esce: si produce più di quanto passa, il bitrate
+    /// scende. Con la coda ferma (blocco del collegamento) no.
+    #[test]
+    fn holding_most_of_the_time_lowers_the_bitrate_unless_the_link_is_stalled() {
+        let cap = 2 * 1024 * 1024;
+        let run = |drain_share: f64| {
+            let mut host = opened();
+            let start = host.target_bitrate_bps();
+            let mut queued = 0usize;
+            let frame = (start / 8 / 60) as usize * 2;
+            let mut t = 1_000_000u64;
+            for _ in 0..600 {
+                if host.encode_allowed(t, queued, cap, LinkKind::Lan, true) {
+                    host.plan_frame(t, false, queued, cap, LinkKind::Lan);
+                    host.frame_sent(t, false, frame, 0, LinkKind::Lan);
+                    queued += frame;
+                }
+                queued = queued.saturating_sub((frame as f64 * drain_share) as usize);
+                t += 16_667;
+            }
+            (start, host.target_bitrate_bps(), host.rate_cuts().held)
+        };
+        // esce metà di quello che l'encoder produce: banda che manca
+        let (start, after, held) = run(0.5);
+        assert!(held >= 1 && after < start, "taglio per encoder trattenuto: {held}, {start} → {after}");
+        // non esce nulla: blocco del collegamento, nessun taglio
+        let (start, after, held) = run(0.0);
+        assert_eq!((held, after), (0, start));
+        // esce tutto: nessun taglio
+        let (start, after, held) = run(1.0);
+        assert_eq!((held, after), (0, start));
+    }
+
+    /// Il primo via libera della sessione apre qualche secondo di tolleranza (il trasporto sta partendo).
+    #[test]
+    fn the_first_frame_opens_the_ramp() {
+        let mut host = opened();
+        assert!(!host.in_ramp(5_000_000));
+        host.encode_allowed(5_000_000, 0, 1 << 20, LinkKind::P2pDirect, true);
+        assert!(host.in_ramp(5_000_000 + RAMP_GRACE_US - 1));
+        assert_eq!(host.resume_ramp(5_100_000), Some(5_000_000));
+        assert!(!host.in_ramp(5_000_000 + RAMP_GRACE_US));
     }
 }

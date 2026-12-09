@@ -223,6 +223,17 @@ impl ProbeRecorder {
             pct(0.95),
             pct(1.0)
         );
+        // arrivi finiti molto prima della fine della prova: non è la rete che consegna poco, è qualcosa che si è rotto a
+        // metà (nella prova del 09/12 un cambio di percorso di iroh con pacchetti più piccoli, corretto nella 1.7.0)
+        let expected_us = u64::from(self.duration_ms) * 1000;
+        if span_us + 5_000_000 < expected_us {
+            let _ = writeln!(
+                out,
+                "Arrivi finiti a {:.0} s su {} s: il resto non è arrivato (percorso cambiato o collegamento caduto)",
+                span_us as f64 / 1e6,
+                expected_us / 1_000_000
+            );
+        }
         if !rtts.is_empty() {
             let rp = |p: f64| rtts[((rtts.len() - 1) as f64 * p) as usize] / 1000;
             let _ = writeln!(
@@ -358,6 +369,58 @@ impl DeliveryTrace {
     /// RTT minimo dei ping durante la prova (ms), se registrato.
     pub fn min_rtt_ms(&self) -> Option<u32> {
         self.rtts.iter().map(|&(_, r)| r).min()
+    }
+
+    /// Probabilità di perdita per intervallo (parti per milione), per il banco (dalla 1.7.0). La prova attribuisce i
+    /// pacchetti persi all'intervallo del primo arrivo dopo il buco: quelli persi durante un blocco si ridistribuiscono
+    /// sugli intervalli vuoti che lo precedono (persi lì, cioè mandati mentre il collegamento era fermo).
+    pub fn loss_ppm(&self) -> Vec<u32> {
+        let n = self.buckets.len();
+        let mut lost = vec![0u64; n];
+        for (b, bucket) in self.buckets.iter().enumerate() {
+            if bucket.lost == 0 {
+                continue;
+            }
+            let empty_before = self.buckets[..b].iter().rev().take_while(|x| x.arrived == 0).count();
+            let span = empty_before as u64 + 1;
+            let l = u64::from(bucket.lost);
+            for (k, slot) in lost[b - empty_before..=b].iter_mut().enumerate() {
+                *slot += l / span + u64::from((k as u64) < l % span);
+            }
+        }
+        self.buckets
+            .iter()
+            .zip(lost)
+            .map(|(bucket, l)| {
+                let total = l + u64::from(bucket.arrived);
+                (l * 1_000_000).checked_div(total).map_or(0, |ppm| ppm as u32)
+            })
+            .collect()
+    }
+
+    /// Ritardo in più del verso di ritorno (iPhone → host) ai campioni di RTT: (ms dal primo arrivo, ms in più), cioè
+    /// RTT − RTT minimo − ritardo in più dell'andata in quell'istante, mai sotto zero. Sul 5G l'uplink ha un suo jitter
+    /// (nella prova del 09/12: p50 19 ms, p90 33 ms) che rallenta conferme e statistiche: il banco lo riproduce.
+    pub fn uplink_extra_ms(&self) -> Vec<(u64, u32)> {
+        let Some(min_rtt) = self.min_rtt_ms() else { return Vec::new() };
+        let bucket_ms = (self.bucket_us / 1000).max(1);
+        let mut fwd = Vec::with_capacity(self.buckets.len());
+        let mut last = 0u32;
+        for b in &self.buckets {
+            if let Some(d) = b.extra_delay_ms {
+                last = d;
+            }
+            fwd.push(last);
+        }
+        self.rtts
+            .iter()
+            .filter(|&&(t, _)| t >= 0)
+            .map(|&(t, r)| {
+                let i = ((t as u64 / bucket_ms) as usize).min(fwd.len().saturating_sub(1));
+                let f = fwd.get(i).copied().unwrap_or(0);
+                (t as u64, r.saturating_sub(min_rtt).saturating_sub(f))
+            })
+            .collect()
     }
 }
 

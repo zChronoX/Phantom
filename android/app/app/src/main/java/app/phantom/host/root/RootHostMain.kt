@@ -91,6 +91,8 @@ object RootHostMain {
             preferHevc = preferHevc,
             mode = CaptureMode.ROOT,
             intraRefresh = System.getProperty("phantom.intraRefresh") == "true",
+            // predefinita accesa: un worker avviato da una versione vecchia dell'app non passa la proprietà
+            gpuFeed = System.getProperty("phantom.gpuFeed") != "false",
         )
 
         WorkerEnvironment.notes.forEach { emit("LOG|Ambiente worker: $it") }

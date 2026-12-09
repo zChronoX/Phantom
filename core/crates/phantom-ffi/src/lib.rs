@@ -521,6 +521,8 @@ pub struct RateCuts {
     pub spared: u32,
     /// Svuotamenti in P2P diretto che non hanno abbassato il bitrate perché la consegna era al passo (dalla 1.6.3).
     pub drain_spared: u32,
+    /// Riduzioni perché l'encoder restava trattenuto con il collegamento che si muove (dalla 1.7.0).
+    pub held: u32,
     /// Consegnato / spedito nell'ultima finestra, in percento (`None` se non misurabile).
     pub delivered_pct: Option<u32>,
     /// Velocità di consegna nell'ultima finestra (kbit/s), se misurabile.
@@ -563,6 +565,10 @@ pub struct HostCounters {
     pub target_bitrate_bps: u64,
     /// Keyframe spediti.
     pub keyframes_sent: u64,
+    /// Volte in cui l'encoder è stato trattenuto perché la coda di invio era piena (dalla 1.7.0).
+    pub encoder_holds: u64,
+    /// Frame dello schermo non codificati per questo.
+    pub frames_held: u64,
 }
 
 /// Rapporto periodico dell'host per la telemetria (encoder, coda di invio, stato termico).
@@ -661,11 +667,8 @@ pub struct ClientCounters {
     pub clock_offset_us: Option<i64>,
 }
 
-/// Minimo del trasporto in P2P: ritmo d'invio di almeno 2 × il bitrate obiettivo (i keyframe partono in fretta) e
-/// finestra conseguente ([`QuicConnection::set_ramp_floor`]).
-const P2P_FLOOR_RATE_NUM: u64 = 2;
-const P2P_FLOOR_RATE_DEN: u64 = 1;
-/// Durata del minimo del P2P a ogni rinnovo: se l'host smette di mandare frame (pausa, sessione chiusa) scade da solo.
+/// Durata del minimo del trasporto a ogni rinnovo: se l'host smette di mandare frame e di chiedere il via libera
+/// all'encoder (pausa, sessione chiusa) scade da solo.
 const P2P_FLOOR_HOLD: Duration = Duration::from_secs(2);
 
 struct HostInner {
@@ -683,6 +686,8 @@ pub struct PhantomHost {
     probe_sent: AtomicU64,
     /// Thread della prova di rete in corso.
     probe_running: AtomicBool,
+    /// Pacchetti della prova rifiutati dal trasporto (dalla 1.7.0).
+    probe_failed: AtomicU64,
 }
 
 /// Coda di invio oltre la quale la prova di rete aspetta: il collegamento resta saturo, ma i pacchetti non si perdono
@@ -698,6 +703,7 @@ impl PhantomHost {
             inner: Mutex::new(HostInner { host: Host::new(settings.into()), next_frame_id: 0, floor_for: None }),
             probe_sent: AtomicU64::new(0),
             probe_running: AtomicBool::new(false),
+            probe_failed: AtomicU64::new(0),
         })
     }
 
@@ -711,6 +717,7 @@ impl PhantomHost {
             inner: Mutex::new(HostInner { host: Host::new(cfg), next_frame_id: 0, floor_for: None }),
             probe_sent: AtomicU64::new(0),
             probe_running: AtomicBool::new(false),
+            probe_failed: AtomicU64::new(0),
         })
     }
 
@@ -791,15 +798,15 @@ impl PhantomHost {
             // ritorno dal background: il trasporto ha dimenticato la banda (in pausa passava solo l'audio). Per i secondi
             // della ripresa gli si dà un minimo di ritmo e finestra pari al bitrate di prima (più un margine): senza, il
             // primo frame arrivava dopo ~5 s (banco `e2e_transport`, «0 fps» dei test del 25/11)
-            if link != LinkKind::Lan {
-                // P2P: minimo permanente legato al bitrate deciso da Phantom. BBR v3 di `noq` riduce la finestra quando
-                // le perdite di un giro superano il 2% del traffico in volo: a bitrate basso basta un pacchetto perso
-                // dal Wi-Fi (il powerline ne perde 4–6 al secondo a qualunque velocità) e la finestra scendeva a 5–35 KB,
-                // con il video fermo anche per decine di secondi (test del 02/12: 1,7 Mbit/s in P2P contro 13,4 in LAN
-                // sulla stessa rete). La congestione vera la gestisce già il controllo del bitrate, che abbassa
-                // l'obiettivo e con lui il minimo. Si rinnova a ogni frame e scade da solo se i frame smettono.
-                let rate = g.host.target_bitrate_bps().saturating_mul(P2P_FLOOR_RATE_NUM) / P2P_FLOOR_RATE_DEN;
-                connection.set_ramp_floor(rate, P2P_FLOOR_HOLD);
+            if link != LinkKind::Lan || g.host.source_gated() {
+                // minimo permanente deciso dal controllo del bitrate (dalla 1.7.0 `transport_rate_bps`: 2,5 volte
+                // l'obiettivo con parità e intestazioni, o più se il collegamento ha dimostrato di più). BBR v3 di `noq`
+                // riduce la finestra quando le perdite di un giro superano il 2% del traffico in volo: a bitrate basso
+                // bastava un pacchetto perso dal Wi-Fi e la finestra scendeva a 5–35 KB (test del 02/12). E con
+                // l'encoder trattenuto alla sorgente anche in LAN, dopo uno schermo fermo, il trasporto aveva dimenticato
+                // la banda e la coda trattenuta abbassava il bitrate. La congestione vera la gestisce il controllo del
+                // bitrate, che abbassa l'obiettivo e con lui il minimo. Si rinnova a ogni frame e scade da solo.
+                connection.set_ramp_floor(g.host.rate().transport_rate_bps(), P2P_FLOOR_HOLD);
             } else if let Some(start) = g.host.resume_ramp(capture_ts_us) {
                 if g.floor_for != Some(start) {
                     g.floor_for = Some(start);
@@ -843,6 +850,37 @@ impl PhantomHost {
         report
     }
 
+    /// L'encoder può codificare un frame adesso? (dalla 1.7.0) Per l'app che alimenta l'encoder da sé (pipeline GPU):
+    /// va chiamata prima di passare un'immagine all'encoder, con la connessione su cui si spedisce e l'orologio
+    /// dell'host. `false` se la coda di invio del trasporto è piena (o il video in pausa): l'immagine non si codifica e
+    /// al via libera si codifica la più recente, come un frame normale. Così nessun frame già codificato si butta e
+    /// non servono keyframe per ripartire (vedi `Host::encode_allowed`). `fresh`: si chiede per un'immagine nuova, non
+    /// per riprovare la stessa (serve solo a contare le immagini trattenute). Rinnova anche il minimo del trasporto,
+    /// che altrimenti con l'encoder fermo a lungo scadrebbe.
+    pub fn encode_allowed(&self, connection: Arc<QuicConnection>, now_us: u64, fresh: bool) -> bool {
+        let capacity = connection.send_buffer_capacity();
+        let queued = capacity.saturating_sub(connection.send_buffer_space());
+        let link = if !connection.is_p2p() {
+            LinkKind::Lan
+        } else if connection.link_stats().via_relay {
+            LinkKind::Relay
+        } else {
+            LinkKind::P2pDirect
+        };
+        let mut g = lock(&self.inner);
+        let allowed = g.host.encode_allowed(now_us, queued, capacity, link, fresh);
+        if !g.host.video_paused(now_us) {
+            connection.set_ramp_floor(g.host.rate().transport_rate_bps(), P2P_FLOOR_HOLD);
+        }
+        allowed
+    }
+
+    /// L'app non trattiene più l'encoder (la pipeline GPU si è fermata): lo scarto alla sorgente torna come fino alla
+    /// 1.6.3 (vedi `Host::stop_encoder_gate`).
+    pub fn stop_encoder_gate(&self) {
+        lock(&self.inner).host.stop_encoder_gate();
+    }
+
     /// Frame saltati finora dallo scarto alla sorgente (coda di invio troppo piena).
     pub fn frames_skipped(&self) -> u64 {
         lock(&self.inner).host.frames_skipped()
@@ -866,6 +904,7 @@ impl PhantomHost {
             drain: c.drain,
             spared: c.spared,
             drain_spared: c.drain_spared,
+            held: c.held,
             delivered_pct: pace.map(|p| (p.ratio() * 100.0).round().clamp(0.0, 1000.0) as u32),
             delivered_kbps: pace.map(|p| (p.rx_bps / 1000).min(u64::from(u32::MAX)) as u32),
         }
@@ -910,6 +949,8 @@ impl PhantomHost {
             bitrate_decreases: s.bitrate_decreases,
             target_bitrate_bps: g.host.target_bitrate_bps(),
             keyframes_sent: s.keyframes_sent,
+            encoder_holds: g.host.encoder_holds().0,
+            frames_held: g.host.encoder_holds().1,
         }
     }
 
@@ -978,6 +1019,7 @@ impl PhantomHost {
             return false;
         }
         self.probe_sent.store(0, Ordering::Relaxed);
+        self.probe_failed.store(0, Ordering::Relaxed);
         let me = Arc::clone(&self);
         let spawned = std::thread::Builder::new().name("phantom-net-probe".into()).spawn(move || {
             me.run_net_probe(&connection, now_us);
@@ -998,6 +1040,12 @@ impl PhantomHost {
     /// Pacchetti spediti dall'ultima prova di rete (per il log).
     pub fn net_probe_sent(&self) -> u64 {
         self.probe_sent.load(Ordering::Relaxed)
+    }
+
+    /// Pacchetti dell'ultima prova di rete rifiutati dal trasporto (per il log, dalla 1.7.0): di solito un cambio di
+    /// percorso con datagrammi più piccoli.
+    pub fn net_probe_failed(&self) -> u64 {
+        self.probe_failed.load(Ordering::Relaxed)
     }
 
     /// `true` se la sessione è stata chiusa (dal client o da [`PhantomHost::close`]): l'app deve fermare il trasporto.
@@ -1804,9 +1852,16 @@ impl PhantomHost {
             HEADER_LEN, MAX_DATAGRAM, MAX_PROBE_PADDING, NET_PROBE_RATE_BPS, PROBE_HEADER_LEN,
         };
         let start = std::time::Instant::now();
-        let max = connection.max_datagram_size().map_or(MAX_DATAGRAM, |m| (m as usize).min(MAX_DATAGRAM));
-        let padding = max.saturating_sub(HEADER_LEN + PROBE_HEADER_LEN).min(MAX_PROBE_PADDING);
-        let packet_bits = ((HEADER_LEN + PROBE_HEADER_LEN + padding) * 8) as u64;
+        // dimensione dei pacchetti: quella del primo giro resta il passo del ritmo, ma ogni pacchetto si fa entrare nel
+        // massimo che il trasporto accetta in quel momento (dalla 1.7.0). Prima si calcolava una volta sola: nella prova
+        // del 09/12 iroh ha cambiato percorso a metà, il nuovo accettava pacchetti più piccoli e per 53 s ogni invio è
+        // stato rifiutato (contato lo stesso come spedito)
+        let fit = |max: Option<u32>| {
+            let max = max.map_or(MAX_DATAGRAM, |m| (m as usize).min(MAX_DATAGRAM));
+            max.saturating_sub(HEADER_LEN + PROBE_HEADER_LEN).min(MAX_PROBE_PADDING)
+        };
+        let first_padding = fit(connection.max_datagram_size());
+        let packet_bits = ((HEADER_LEN + PROBE_HEADER_LEN + first_padding) * 8) as u64;
         // `paced`: pacchetti già messi in conto al ritmo della prova; `seq`: pacchetti spediti davvero (numerati senza
         // buchi, così i buchi che vede il client sono perdite della rete)
         let (mut paced, mut seq) = (0u64, 0u32);
@@ -1823,13 +1878,20 @@ impl PhantomHost {
                 // il collegamento non tiene il ritmo (è quello che si misura): non si accumula debito
                 paced = paced.max(due.saturating_sub(32));
             } else {
+                let padding = fit(connection.max_datagram_size());
                 let mut burst = 0;
                 while paced < due && burst < 64 {
                     let Some(d) = lock(&self.inner).host.probe_datagram(now_us, seq, padding) else { break 'probe };
-                    let _ = connection.send_counted(&d);
                     paced += 1;
-                    seq = seq.wrapping_add(1);
                     burst += 1;
+                    if connection.send_counted(&d).sent {
+                        seq = seq.wrapping_add(1);
+                    } else {
+                        // rifiutato (troppo grande per il percorso nuovo, connessione che si chiude): non è partito e
+                        // non si numera, altrimenti il client lo conterebbe come perso dalla rete
+                        self.probe_failed.fetch_add(1, Ordering::Relaxed);
+                        break;
+                    }
                 }
             }
             self.probe_sent.store(u64::from(seq), Ordering::Relaxed);
