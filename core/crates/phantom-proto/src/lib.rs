@@ -44,6 +44,10 @@ pub const AUDIO_HEADER_LEN: usize = 22;
 pub const MAX_AUDIO_PAYLOAD: usize = MAX_DATAGRAM - HEADER_LEN - AUDIO_HEADER_LEN;
 /// Lunghezza massima del testo UTF-8 negli appunti condivisi.
 pub const MAX_CLIPBOARD_BYTES: usize = 1024;
+/// Intestazione specifica del pacchetto della prova di rete, escluso il riempimento.
+pub const PROBE_HEADER_LEN: usize = 26;
+/// Riempimento massimo di un pacchetto della prova di rete.
+pub const MAX_PROBE_PADDING: usize = MAX_DATAGRAM - HEADER_LEN - PROBE_HEADER_LEN;
 /// Byte di testo per pezzo di [`Message::HostLog`] (sta in un datagramma anche con la MTU minima).
 pub const MAX_HOST_LOG_CHUNK: usize = 1000;
 /// Pezzi massimi di un log dell'host (circa 128 KB).
@@ -85,6 +89,8 @@ pub enum Kind {
     HostReport = 15,
     /// Un pezzo del log dell'host, chiesto dal client per la diagnosi (host → client).
     HostLog = 16,
+    /// Pacchetto di riempimento della prova di rete (host → client, dalla 1.6.3).
+    Probe = 17,
 }
 
 impl Kind {
@@ -106,6 +112,7 @@ impl Kind {
             14 => Kind::Control,
             15 => Kind::HostReport,
             16 => Kind::HostLog,
+            17 => Kind::Probe,
             _ => return None,
         })
     }
@@ -231,7 +238,16 @@ pub enum ControlCommand {
     PauseVideo = 14,
     /// Il client è tornato in primo piano: il video riparte subito da un keyframe.
     ResumeVideo = 15,
+    /// Prova di rete (dalla 1.6.3): per [`NET_PROBE_DURATION_US`] l'host ferma il video e spedisce
+    /// [`Message::Probe`] a ritmo fisso ([`NET_PROBE_RATE_BPS`]); il client registra come arrivano.
+    NetProbe = 16,
 }
+
+/// Durata della prova di rete ([`ControlCommand::NetProbe`]).
+pub const NET_PROBE_DURATION_US: u64 = 90_000_000;
+/// Ritmo della prova di rete (bit/s): un po' sopra il massimo del bitrate in P2P (20 Mbit/s), così il collegamento
+/// lavora al limite e la traccia dice quanta banda c'è davvero, momento per momento.
+pub const NET_PROBE_RATE_BPS: u64 = 24_000_000;
 
 /// Durata di una richiesta [`ControlCommand::PauseVideo`]: se il client non la rinnova entro questo tempo (datagramma
 /// perso, app sospesa) l'host riprende da solo a mandare il video.
@@ -256,6 +272,7 @@ impl ControlCommand {
             13 => ControlCommand::SendLog,
             14 => ControlCommand::PauseVideo,
             15 => ControlCommand::ResumeVideo,
+            16 => ControlCommand::NetProbe,
             _ => return None,
         })
     }
@@ -291,6 +308,8 @@ pub mod caps {
     pub const HOST_LOG: u32 = 1 << 11;
     /// Pausa del video mentre il client è in background (`ControlCommand::PauseVideo`/`ResumeVideo`).
     pub const VIDEO_PAUSE: u32 = 1 << 12;
+    /// Prova di rete (`ControlCommand::NetProbe` → `Message::Probe`), dalla 1.6.3.
+    pub const NET_PROBE: u32 = 1 << 13;
 }
 
 /// Motivi del messaggio [`Message::Close`].
@@ -454,6 +473,21 @@ pub enum Message<'a> {
     },
     /// Rapporto periodico dell'host per la telemetria (host → client).
     HostReport(HostReport),
+    /// Pacchetto di riempimento della prova di rete (host → client).
+    Probe {
+        /// Identificativo della prova (cresce a ogni prova).
+        probe_id: u32,
+        /// Numero progressivo del pacchetto nella prova (da 0).
+        seq: u32,
+        /// Orologio dell'host alla partenza (µs).
+        t_host_us: u64,
+        /// Ritmo della prova (kbit/s).
+        rate_kbps: u32,
+        /// Durata della prova (ms).
+        duration_ms: u32,
+        /// Riempimento (massimo [`MAX_PROBE_PADDING`] byte, contenuto qualsiasi).
+        padding: &'a [u8],
+    },
 }
 
 /// Rapporto periodico dell'host (circa una volta al secondo): cosa sta facendo davvero l'encoder e com'è la coda di
@@ -659,6 +693,7 @@ impl Message<'_> {
             Message::HostLog { .. } => Kind::HostLog,
             Message::Control { .. } => Kind::Control,
             Message::HostReport(_) => Kind::HostReport,
+            Message::Probe { .. } => Kind::Probe,
         }
     }
 
@@ -785,6 +820,19 @@ impl Message<'_> {
             Message::Control { ctrl_seq, command } => {
                 put_u32(out, *ctrl_seq);
                 out.push(*command as u8);
+            }
+            Message::Probe { probe_id, seq, t_host_us, rate_kbps, duration_ms, padding } => {
+                if padding.len() > MAX_PROBE_PADDING {
+                    out.truncate(start);
+                    return Err(DecodeError::TooLarge);
+                }
+                put_u32(out, *probe_id);
+                put_u32(out, *seq);
+                put_u64(out, *t_host_us);
+                put_u32(out, *rate_kbps);
+                put_u32(out, *duration_ms);
+                put_u16(out, padding.len() as u16);
+                out.extend_from_slice(padding);
             }
             Message::HostReport(r) => {
                 put_u16(out, r.encoder_fps_x10);
@@ -999,6 +1047,19 @@ pub fn decode(buf: &[u8]) -> Result<(Header, Message<'_>), DecodeError> {
             let bytes = r.take(len)?;
             Message::HostLog { log_id, part, parts, bytes }
         }
+        Kind::Probe => {
+            let probe_id = r.u32()?;
+            let seq = r.u32()?;
+            let t_host_us = r.u64()?;
+            let rate_kbps = r.u32()?;
+            let duration_ms = r.u32()?;
+            let len = r.u16()? as usize;
+            if len > MAX_PROBE_PADDING {
+                return Err(DecodeError::BadField("probe len"));
+            }
+            let padding = r.take(len)?;
+            Message::Probe { probe_id, seq, t_host_us, rate_kbps, duration_ms, padding }
+        }
         Kind::Control => {
             let ctrl_seq = r.u32()?;
             let command = ControlCommand::from_u8(r.u8()?).ok_or(DecodeError::BadField("control command"))?;
@@ -1178,12 +1239,24 @@ mod tests {
         roundtrip(&Message::Control { ctrl_seq: 3, command: ControlCommand::ScreenOff });
         roundtrip(&Message::Control { ctrl_seq: 4, command: ControlCommand::WakeScreen });
         roundtrip(&Message::Control { ctrl_seq: 5, command: ControlCommand::ScreenOn });
-        for v in 1..=15u8 {
+        for v in 1..=16u8 {
             let command = ControlCommand::from_u8(v).expect("comando noto");
             assert_eq!(command as u8, v);
             roundtrip(&Message::Control { ctrl_seq: u32::from(v), command });
         }
-        assert!(ControlCommand::from_u8(0).is_none() && ControlCommand::from_u8(16).is_none());
+        assert!(ControlCommand::from_u8(0).is_none() && ControlCommand::from_u8(17).is_none());
+        let padding = [0xA5u8; MAX_PROBE_PADDING];
+        roundtrip(&Message::Probe {
+            probe_id: 2,
+            seq: 70_000,
+            t_host_us: 123_456_789,
+            rate_kbps: 24_000,
+            duration_ms: 90_000,
+            padding: &padding,
+        });
+        let full =
+            Message::Probe { probe_id: 1, seq: 0, t_host_us: 0, rate_kbps: 1, duration_ms: 1, padding: &padding };
+        assert_eq!(full.encode(Header { conn_id: 1, seq: 1 }).expect("pieno").len(), MAX_DATAGRAM);
         roundtrip(&Message::HostReport(HostReport {
             encoder_fps_x10: 604,
             encoded_kbps: 14_250,

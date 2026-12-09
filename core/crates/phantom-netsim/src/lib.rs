@@ -12,6 +12,7 @@ pub mod transport;
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
+use std::sync::Arc;
 
 /// Generatore pseudocasuale (splitmix64): piccolo, veloce, identico ovunque. Non è crittografico.
 #[derive(Clone, Debug)]
@@ -71,6 +72,35 @@ impl Burst {
     }
 }
 
+/// Capacità del collegamento intervallo per intervallo, misurata da una prova di rete (dalla 1.6.3): al posto di una
+/// banda fissa, in ogni intervallo passano al massimo `packets[i]` pacchetti da `packet_bytes` (nello stile di
+/// Mahimahi). Un intervallo a zero è un blocco: i pacchetti aspettano in coda. La capacità non usata va persa, come in
+/// un collegamento vero; finita la traccia si ricomincia da capo.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeliveryOpportunities {
+    /// Ampiezza di un intervallo (µs).
+    pub bucket_us: u64,
+    /// Dimensione dei pacchetti misurati (byte del datagramma).
+    pub packet_bytes: u32,
+    /// Pacchetti che passano in ogni intervallo.
+    pub packets: Vec<u32>,
+}
+
+impl DeliveryOpportunities {
+    /// Byte che passano nell'intervallo assoluto `bucket` (la traccia si ripete), intestazioni IP/UDP comprese.
+    fn capacity_bytes(&self, bucket: u64) -> u64 {
+        let n = self.packets.len().max(1) as u64;
+        u64::from(self.packets.get((bucket % n) as usize).copied().unwrap_or(0))
+            * (u64::from(self.packet_bytes) + IP_UDP_OVERHEAD as u64)
+    }
+
+    /// Consegna media della traccia (bit/s, intestazioni IP/UDP comprese).
+    pub fn mean_bps(&self) -> f64 {
+        let total: u64 = (0..self.packets.len() as u64).map(|b| self.capacity_bytes(b)).sum();
+        total as f64 * 8.0 * 1e6 / (self.packets.len().max(1) as u64 * self.bucket_us.max(1)) as f64
+    }
+}
+
 /// Parametri di un verso del collegamento.
 #[derive(Clone, Debug)]
 pub struct LinkConfig {
@@ -96,6 +126,8 @@ pub struct LinkConfig {
     pub bandwidth_bps: Option<u64>,
     /// Capacità della coda del collo di bottiglia in byte (oltre, i pacchetti si perdono).
     pub queue_bytes: usize,
+    /// Capacità misurata intervallo per intervallo (prova di rete): se c'è, sostituisce `bandwidth_bps`.
+    pub opportunities: Option<Arc<DeliveryOpportunities>>,
 }
 
 impl LinkConfig {
@@ -112,6 +144,7 @@ impl LinkConfig {
             duplicate: 0.0,
             bandwidth_bps: None,
             queue_bytes: usize::MAX,
+            opportunities: None,
         }
     }
 
@@ -190,6 +223,63 @@ struct Link {
     /// Istante dell'ultimo aggiornamento dello stato a raffica (`None` = mai: si parte dalla distribuzione a regime).
     last_state_us: Option<u64>,
     stats: LinkStats,
+    /// Con le opportunità di consegna: intervallo assoluto in cui esce l'ultimo pacchetto in coda e byte già usati.
+    trace_bucket: u64,
+    trace_used: u64,
+    /// Pacchetti in coda nel collo di bottiglia: (partenza, byte).
+    trace_queue: VecDeque<(u64, usize)>,
+    trace_queued_bytes: usize,
+}
+
+impl Link {
+    /// Partenza dal collo di bottiglia di un pacchetto da `size` byte che arriva a `now` (opportunità di consegna);
+    /// `None` se la coda è piena.
+    fn trace_depart(&mut self, now: u64, size: usize, tr: &DeliveryOpportunities) -> Option<u64> {
+        while let Some(&(t, s)) = self.trace_queue.front() {
+            if t > now {
+                break;
+            }
+            self.trace_queue.pop_front();
+            self.trace_queued_bytes -= s;
+        }
+        if self.trace_queued_bytes.saturating_add(size) > self.cfg.queue_bytes {
+            return None;
+        }
+        let bucket_us = tr.bucket_us.max(1);
+        let now_bucket = now / bucket_us;
+        if self.trace_bucket < now_bucket || self.trace_queue.is_empty() && self.trace_bucket <= now_bucket {
+            // coda vuota o rimasta indietro: la capacità degli intervalli passati non torna
+            if self.trace_bucket < now_bucket {
+                self.trace_used = 0;
+            }
+            self.trace_bucket = now_bucket;
+            // nell'intervallo corrente è già passato del tempo: la capacità che ne resta è proporzionale
+            let elapsed = now - now_bucket * bucket_us;
+            let cap = tr.capacity_bytes(now_bucket);
+            self.trace_used = self.trace_used.max(cap * elapsed / bucket_us);
+        }
+        let mut need = size as u64;
+        // una traccia tutta a zero non consegna mai: dopo un'ora simulata il pacchetto si perde
+        let limit = self.trace_bucket + 3_600_000_000 / bucket_us;
+        loop {
+            let cap = tr.capacity_bytes(self.trace_bucket);
+            let avail = cap.saturating_sub(self.trace_used);
+            if avail >= need && cap > 0 {
+                self.trace_used += need;
+                let depart = self.trace_bucket * bucket_us + bucket_us * self.trace_used / cap;
+                let depart = depart.max(now);
+                self.trace_queue.push_back((depart, size));
+                self.trace_queued_bytes += size;
+                return Some(depart);
+            }
+            need -= avail;
+            self.trace_bucket += 1;
+            self.trace_used = 0;
+            if self.trace_bucket > limit {
+                return None;
+            }
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -223,6 +313,10 @@ impl NetSim {
             in_bad_state: false,
             last_state_us: None,
             stats: LinkStats::default(),
+            trace_bucket: 0,
+            trace_used: 0,
+            trace_queue: VecDeque::new(),
+            trace_queued_bytes: 0,
         };
         NetSim {
             now_us: 0,
@@ -265,7 +359,15 @@ impl NetSim {
         link.stats.sent += 1;
 
         // coda e banda del collo di bottiglia
-        let depart_us = if let Some(bps) = link.cfg.bandwidth_bps {
+        let depart_us = if let Some(tr) = link.cfg.opportunities.clone() {
+            match link.trace_depart(now, size, &tr) {
+                Some(t) => t,
+                None => {
+                    link.stats.queue_drops += 1;
+                    return;
+                }
+            }
+        } else if let Some(bps) = link.cfg.bandwidth_bps {
             let backlog_us = link.free_at_us.saturating_sub(now);
             let backlog_bytes = (u128::from(backlog_us) * u128::from(bps) / 8 / 1_000_000) as usize;
             if backlog_bytes.saturating_add(size) > link.cfg.queue_bytes {
@@ -618,5 +720,39 @@ mod tests {
         sim.send(Dir::AtoB, vec![4]);
         sim.advance_to(30);
         assert_eq!(sim.recv(Dir::AtoB).map(|(_, d)| d), Some(vec![4]), "ripristino");
+    }
+
+    #[test]
+    fn delivery_opportunities_follow_the_trace_and_hold_packets_during_a_stall() {
+        // 10 ms a intervallo: 5 pacchetti, poi 30 intervalli a zero (300 ms di blocco), poi di nuovo 5
+        let mut packets = vec![5u32; 50];
+        packets.extend(std::iter::repeat_n(0, 30));
+        packets.extend(std::iter::repeat_n(5, 50));
+        let tr = Arc::new(DeliveryOpportunities { bucket_us: 10_000, packet_bytes: 1172, packets });
+        let cfg = LinkConfig {
+            opportunities: Some(tr),
+            queue_bytes: 1_000_000,
+            base_delay_us: 20_000,
+            ..LinkConfig::ideal()
+        };
+        let mut sim = NetSim::new(1, cfg, LinkConfig::ideal());
+        let mut arrivals = Vec::new();
+        // 1 pacchetto da 1172 B ogni ms (più del doppio della capacità): la coda cresce
+        for ms in 0..1300u64 {
+            sim.advance_to(ms * 1000);
+            sim.send(Dir::AtoB, vec![0u8; 1172]);
+            while let Some((t, _)) = sim.recv(Dir::AtoB) {
+                arrivals.push(t);
+            }
+        }
+        sim.advance_to(10_000_000);
+        while let Some((t, _)) = sim.recv(Dir::AtoB) {
+            arrivals.push(t);
+        }
+        // nel blocco (500–800 ms di capacità, +20 ms di propagazione) non arriva nulla
+        assert!(arrivals.iter().all(|&t| !(525_000..815_000).contains(&t)), "arrivi nel blocco");
+        // nei tratti buoni ~5 pacchetti ogni 10 ms
+        let first_half = arrivals.iter().filter(|&&t| (100_000..500_000).contains(&t)).count();
+        assert!((195..=205).contains(&first_half), "{first_half}");
     }
 }

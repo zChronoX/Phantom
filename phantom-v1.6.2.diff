@@ -1,0 +1,1479 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 64ea83d..9680c25 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -2,6 +2,52 @@
+ 
+ Le note di ogni release vengono prese da qui dalla CI (sezione `## [x.y.z]` che corrisponde al tag `vx.y.z`).
+ 
++## [1.6.2] - 2026-12-07
++
++Correzioni guidate dai test della 1.6.1 (05–07/12). Sul 5G la 1.6.1 aveva tolto le perdite e allargato la finestra
++del trasporto (mediana 67–121 KB contro 5–35), ma il bitrate restava a 1,0–1,7 Mbit/s con 9–12 svuotamenti al minuto,
++come con la 1.6.0. La causa era nel controllo del bitrate, non nella rete: il banco di prova ora la riproduce.
++
++### 5G e P2P
++- **Il bitrate non resta più al minimo sul 5G**: il controllo scendeva ogni volta che la coda stimata dai ping superava
++  60 ms, portando il bitrate a poco meno della velocità di consegna degli ultimi 200 ms. Sul 5G il RTT oscilla di
++  decine di ms anche a collegamento scarico (l'HUD mostrava una «coda» di 12–29 ms a 1 Mbit/s) e la radio si blocca
++  per qualche centinaio di ms; e con lo schermo fermo l'encoder non produce frame, quindi la velocità di consegna era
++  quasi zero. Ogni falso allarme portava il bitrate al minimo, e per risalire serviva una coda sotto 8 ms, che sul 5G
++  non c'è quasi mai. Ora l'host confronta quanto ha spedito con quanto il client ha ricevuto (su 1,5 s): in P2P diretto
++  la coda alta abbassa il bitrate solo se il collegamento non consegna quanto si spedisce o se resta alta per 600 ms;
++  a schermo fermo e durante un blocco della radio si aspetta senza tagliare; la discesa va alla velocità di consegna
++  della finestra lunga; con la consegna al passo si sale anche con una coda moderata (fino a 35 ms). In LAN e via relay
++  la coda alta resta congestione come prima, salvo schermo fermo e blocchi. Sul banco, 5G come nei test della 1.6.1:
++  bitrate medio da 1,6 a 11,5 Mbit/s, sopra la soglia dei 720p dal 5% al 67% del tempo; Wi-Fi di casa con un contenuto
++  da telefono da 7,3 a 13,1 Mbit/s.
++- **Niente più tempeste di svuotamenti con i keyframe grandi**: ad alto bitrate un keyframe può superare la soglia della
++  coda di invio P2P; ogni keyframe faceva ripartire uno svuotamento, che ne chiedeva un altro (sul banco, dopo un
++  ritorno dal background a 19,5 Mbit/s, 10 svuotamenti in 3 s e nessun frame mostrato). Ora uno svuotamento subito dopo
++  un keyframe troppo grande abbassa il bitrate quanto basta perché il keyframe occupi al massimo il 60% della coda.
++  Sul banco (5G): svuotamenti da 18 a 4, keyframe da 23 a 7, latenza p50 da 74 a 58 ms.
++- **Log dei tagli del bitrate**: una riga «Bitrate ridotto dalle statistiche» dice quante volte il bitrate è sceso per
++  coda, perdite o svuotamenti, quanti allarmi della coda sono stati ignorati e quanto del traffico spedito è arrivato.
++
++### Ritorno in LAN
++- **Una sessione partita in 5G torna in LAN rientrando a casa**: il diario della 1.6.1 diceva «non c'è un indirizzo LAN
++  salvato» anche con l'indirizzo salvato, perché in 5G la scelta dei candidati toglieva del tutto la LAN. Ora la LAN
++  resta in fondo alla lista (non viene provata finché l'iPhone è solo su rete cellulare) e serve per il ritorno a casa;
++  quando risponde, la riconnessione prova la LAN per prima (prima sarebbe ripartita dal P2P).
++
++### Altro
++- Il log «Rete in affanno» non mostra più valori come «congestioni 18446744073709551605»: in P2P i contatori sono la
++  somma dei percorsi e possono scendere quando uno si chiude.
++
++### Sviluppo
++- Banco `e2e_transport`: scenario «5G reale (05–07/12)» con episodi di ritardo della radio su andata e ritorno e jitter
++  dell'uplink sulle conferme; contenuto da telefono (schermo a tratti fermo, a tratti con piccoli cambiamenti, a tratti
++  in movimento), anche per Wi-Fi, P2P a casa, relay e LAN stretta; la timeline mostra la coda vista dal client; test
++  `jittery_cellular_with_a_phone_screen_is_not_stuck_at_the_minimum`. Con la 1.6.1 il nuovo scenario dà 1,6 Mbit/s medi,
++  come i log.
++- Controllo del bitrate: `rate::judge_paced`, `Pace`, `CutCounters`, `RateController::note_sent`,
++  `set_jitter_tolerant`, `on_oversized_keyframe`; `VideoSender::payload_sent`; nell'FFI `PhantomHost::rate_cuts`.
++
+ ## [1.6.1] - 2026-12-04
+ 
+ Correzioni per la rete mobile e per il P2P, guidate dai test del 30/11–02/12. Il banco di prova ora riproduce quei log
+diff --git a/HANDOFF.md b/HANDOFF.md
+index ef467b5..d43d0a2 100644
+--- a/HANDOFF.md
++++ b/HANDOFF.md
+@@ -1,10 +1,66 @@
+ # Handoff
+ 
+ Scritto: 2026-11-20; aggiornato il 2026-11-24 con la **v1.5.0** (frammenti che seguono la MTU, stalli assorbiti dalla coda, qualità stabile con backoff delle risalite, parità adattiva, ritorno in LAN, diagnosi in un tocco, HUD compatta, silenzio e video in pausa in background, avvio automatico dell'host, limiti di QP, README). Roadmap completa nel documento di progetto «claude/PHANTOM-HANDOFF-ROADMAP.md».
+-Branch: main - base `8308b77` (v1.6.0, commit e tag dell'utente) + v1.6.1 consegnata come diff (vedi «Uncommitted changes»). I commit li fa l'utente: si consegna un `.diff` e un messaggio di commit, niente `format-patch`.
++Branch: main - base `4c74944` (v1.6.1, commit e tag dell'utente) + v1.6.2 consegnata come diff (vedi «Uncommitted changes»). I commit li fa l'utente: si consegna un `.diff` e un messaggio di commit, niente `format-patch`.
+ Cartella sul PC: `C:\Users\Giovanni\Documents\Progetti personali\Phantom\Phantom` (spostata dall'utente).
+ Archivio locale: `archive/f0-avsamplebuffer` - commit 04361a0
+ 
++## Esito dei test 1.6.1 (05–07/12) e risposta della 1.6.2 (07/12)
++
++Tre diagnosi: 05/12 LAN (31 min), 06/12 con sessioni 5G del 05/12 sera e del 06/12 pomeriggio, 07/12 con 5G del 06/12
++sera e del 07/12 mattina. Nessuna sessione a casa via P2P.
++- LAN: come la 1.6.0 (864×1920, 11–15 Mbit/s, 0,8 svuotamenti/min, 10 frame saltati/min). Un blocco del Wi-Fi da 2,6 s
++  alle 13:30 porta a 720p per 2 minuti. «encoder 0 fps · ricevuti 0 fps» nell'HUD a schermo fermo: normale (con
++  l'input da Surface l'encoder non produce frame se nulla cambia).
++- 5G (RTT 45–150 ms): bitrate 1,0–1,7 Mbit/s, 9–12 svuotamenti/min (solo ~25% «per blocco della rete»), 111–164
++  frame saltati/min, latenza 292 ms (p95 339), 279 keyframe in ~10 min di primo piano. Come la 1.6.0 (1,0 Mbit/s,
++  11 svuotamenti/min, 159 saltati/min). La 1.6.1 ha tolto le perdite (quasi tutte le righe «persi 0») e la finestra è
++  67–121 KB (prima 5–35), ma il bitrate non sale. Ogni sessione parte a 10–14,6 Mbit/s per 5–30 s senza perdite e
++  crolla a 1,0 in pochi secondi: la banda c'è.
++- Diario dell'iPhone: «Ritorno in LAN non possibile: per questo dispositivo non c'è un indirizzo LAN salvato» a ogni
++  sessione partita in 5G.
++- Log Android: «congestioni 18446744073709551605» (contatore P2P che scende, sottrazione senza segno).
++
++Cause trovate:
++- **Controllo del bitrate** (`rate.rs`): coda ≥ 60 ms = congestione, con discesa alla velocità di consegna degli
++  ultimi 200 ms (fino a metà per colpo, ogni 300 ms). Sul 5G il RTT oscilla di decine di ms da solo (HUD: «coda» 12–29
++  ms a 1 Mbit/s); lo schermo del telefono è spesso fermo, l'encoder non produce frame e la velocità di consegna è
++  quasi zero: un falso allarme → bitrate al minimo. Per risalire serve una coda < 8 ms, rara sul 5G; il tetto
++  (velocità × 0,82) resta al minimo. Il banco non lo vedeva perché il suo encoder riempiva sempre il bitrate.
++- **Ritorno in LAN** (`PairingModels.swift`): con l'iPhone solo su rete cellulare `EndpointCandidateSelector` toglieva
++  del tutto la LAN, quindi la sessione non aveva un indirizzo da sondare.
++
++Risposta della 1.6.2:
++- `rate.rs`: `RateController::note_sent` (byte di payload consegnati al trasporto, `VideoSender::payload_sent`, stessa
++  unità di `rx_bytes`), `Pace` (spedito sfasato di un RTT recente, consegnato, «silenzio» = intervallo fra due
++  statistiche con < 10% consegnato), `judge_paced`. In P2P diretto (`set_jitter_tolerant`, impostato da
++  `Host::plan_frame`): coda alta = congestione solo con consegna < 85% (93% con perdite) o coda alta per 3 statistiche
++  di fila (600 ms), mai a schermo fermo (< 10% dell'obiettivo spedito) o con un silenzio; discesa alla consegna della
++  finestra da 1,5 s; salita anche con coda < 35 ms se consegna ≥ 93% e spedito ≥ 50% dell'obiettivo. In LAN e relay
++  la coda alta resta congestione (salvo schermo fermo e silenzio), discesa come prima, salita solo sotto 8 ms. Senza
++  `note_sent` tutto come prima.
++- `Host::on_drain_started` + `RateController::on_oversized_keyframe`: uno svuotamento entro 1,5 s da un keyframe più
++  grande del 60% della soglia della coda (80% della capacità) abbassa subito il bitrate in proporzione e fissa un tetto
++  (anche nel periodo di avvio). Sul banco evitava 10 svuotamenti in 3 s al ritorno dal background a 19,5 Mbit/s.
++- Log: `PhantomHost::rate_cuts` (FFI) → riga «Bitrate ridotto dalle statistiche (ultimi 5 s): …» con tagli per coda,
++  perdite e svuotamenti, allarmi ignorati e percentuale consegnata; `counterDelta` per i contatori P2P che scendono.
++- iPhone: in 5G le LAN restano in fondo ai candidati (la sessione non le prova finché è solo su rete cellulare); al
++  ritorno in LAN la riconnessione prova la LAN per prima.
++- Banco: `cellular_dec` («5G reale (05–07/12)»: episodi di ritardo su andata e ritorno, jitter 0–50 ms sull'uplink e
++  sulle conferme, `back_events`), `phone_content` (schermo fermo 40%, leggero 25%, in movimento 35%). Numeri (media
++  di 3 seed, prima → dopo): 5G reale 1,6 → 11,5 Mbit/s, sopra 720p 5% → 67%; Wi-Fi con contenuto da telefono 7,3 →
++  13,1; 5G (25/11) svuotamenti 18 → 4, keyframe 23 → 7, latenza p50 74 → 58 ms (bitrate 17,0 → 9,8: il tetto dei
++  keyframe); relay lento p50 208 → 181 ms; LAN stretta invariata.
++- Provato e scartato: sfasamento con il RTT di base (gli episodi di ritardo della radio sembravano banda mancante:
++  5G reale 10,6); congestione anche con coda moderata e consegna in ritardo (5G reale 10,1, relay invariato); minimo
++  di finestra P2P di almeno 250 ms di ritmo (5G reale 19,6 ma latenza p50 su 5G 67 → 96 ms, relay 221 → 306).
++- Rimandato: LTR (P1.3). Con il bitrate che sale svuotamenti e keyframe dovrebbero calare molto; misurare prima
++  l'effetto della 1.6.2, poi decidere se serve ancora.
++
++Da verificare nei test della 1.6.2: su 5G bitrate sopra 5 Mbit/s per buona parte del tempo e 720p; righe «Bitrate
++ridotto dalle statistiche» rare, con «allarmi della coda ignorati» > 0; meno keyframe; latenza su 5G (1.6.1: 292/339);
++rientrando a casa in P2P la riga «LAN di nuovo raggiungibile … passo dal P2P alla LAN»; in LAN nessun peggioramento.
++
+ ## Esito dei test 1.6.0 (30/11–02/12) e risposta della 1.6.1 (04/12)
+ 
+ Quattro diagnosi (30/11 LAN, 02/12 pomeriggio 5G, 02/12 sera 5G e poi casa via P2P, più una del 25/11 con la 1.5.0).
+@@ -385,6 +441,13 @@ Atteso: cinque blocchi, ognuno con «Tutti i test superati» (l'ultimo è
+ 
+ ## Uncommitted changes
+ 
++**v1.6.2** (base: v1.6.1 = commit `4c74944`). Consegnata come `phantom-v1.6.2.diff` + messaggio di commit, preparata
++dal clone del container (PC acceso, diff scritto anche nella cartella del repo). Verificato nel container: fmt, clippy
++`-D warnings`, `cargo test --workspace --release` (core 73, e2e_netsim 10, e2e_transport 6, video 14, netsim 18, FFI
++17), `cargo doc -D warnings`, binding Kotlin e Swift rigenerati, `kotlinc` di `main` + test, test JVM, Swift senza
++errori di sintassi (tree-sitter). Banco: `cargo test --release -p phantom-core --test e2e_transport -- --ignored
++--nocapture` (report) e `PHANTOM_TIMELINE=1 PHANTOM_SCENARIO=5g-reale` (sequenza del nuovo scenario).
++
+ **v1.6.1** (base: v1.6.0 = commit `8308b77`). Consegnata come `phantom-v1.6.1.diff` + messaggio di commit, preparata
+ dal clone del container con il PC spento. Verificato nel container: fmt, clippy `-D warnings`,
+ `cargo test --workspace --release` (core 66, e2e_netsim 10, e2e_transport 5, video 14, netsim 18, FFI 17), `cargo doc
+diff --git a/PROGRESS.md b/PROGRESS.md
+index 8a58934..f0228c7 100644
+--- a/PROGRESS.md
++++ b/PROGRESS.md
+@@ -1,11 +1,15 @@
+ # Stato del lavoro
+ 
+-Ultimo aggiornamento: 2026-12-04. Branch `main`, base `8308b77` (v1.6.0) più la v1.6.1 (diff consegnato).
++Ultimo aggiornamento: 2026-12-07. Branch `main`, base `4c74944` (v1.6.1) più la v1.6.2 (diff consegnato).
+ Roadmap fino alla 2.0.0: documento di progetto «claude/PHANTOM-HANDOFF-ROADMAP.md».
+ Regole di lavoro in `AGENTS.md`; ripresa in `HANDOFF.md`.
+ 
+ ## Ultime release
+ 
++- **v1.6.2** (2026-12-07): sul 5G il bitrate non resta più al minimo (il controllo scambiava il jitter della radio e lo
++  schermo fermo per congestione: ora confronta quanto l'host spedisce con quanto arriva), niente tempeste di
++  svuotamenti con i keyframe grandi, una sessione partita in 5G torna in LAN rientrando a casa, riga di log con i tagli
++  del bitrate. Il banco riproduce i log della 1.6.1 (schermo da telefono, jitter dell'uplink).
+ - **v1.6.1** (2026-12-04): il trasporto P2P non si strozza più con le perdite casuali del Wi-Fi (minimo legato al
+   bitrate deciso da Phantom: nei test del 02/12 il bitrate restava a 1–1,7 Mbit/s su 5G e a casa via P2P), i blocchi
+   della radio non abbassano il bitrate, parità che non oscilla più, diario del ritorno in LAN. Il banco riproduce ora
+diff --git a/android/app/app/build.gradle.kts b/android/app/app/build.gradle.kts
+index 2559166..04a11f7 100644
+--- a/android/app/app/build.gradle.kts
++++ b/android/app/app/build.gradle.kts
+@@ -12,7 +12,7 @@ android {
+         minSdk = 26
+         targetSdk = 34
+         versionCode = System.getenv("BUILD_NUMBER")?.toIntOrNull() ?: 1
+-        versionName = "1.6.1"
++        versionName = "1.6.2"
+ 
+         ndk {
+             abiFilters += listOf("arm64-v8a", "x86_64")
+diff --git a/android/app/app/src/main/java/app/phantom/host/stream/PhantomHostSession.kt b/android/app/app/src/main/java/app/phantom/host/stream/PhantomHostSession.kt
+index 478bf94..516c4e5 100644
+--- a/android/app/app/src/main/java/app/phantom/host/stream/PhantomHostSession.kt
++++ b/android/app/app/src/main/java/app/phantom/host/stream/PhantomHostSession.kt
+@@ -726,6 +726,9 @@ class PhantomHostSession(
+                     var loggedDrains = 0L
+                     var loggedStallDrains = 0L
+                     var loggedTooLarge = 0L
++                    // tagli del bitrate decisi dalle statistiche del client (coda e perdite) e allarmi ignorati, dalla 1.6.2
++                    var loggedRateCuts = 0L
++                    var loggedSpared = 0L
+                     var loggedFecGroup = -1
+                     while (running.get() && clientActive.get() && !conn.isClosed() && !phantomHost.isClosed()) {
+                         val nowMs = SystemClock.elapsedRealtime()
+@@ -915,8 +918,10 @@ class PhantomHostSession(
+                             // congestione piccola con RTT normale dice «controllo di congestione».
+                             val quic = try {
+                                 val ls = conn.linkStats()
+-                                val lost = ls.lostPackets - loggedLost
+-                                val cong = ls.congestionEvents - loggedCongestion
++                                // in P2P i contatori sono la somma dei percorsi: se un percorso si chiude possono scendere
++                                // (nella 1.6.1 il log mostrava «congestioni 18446744073709551605»)
++                                val lost = counterDelta(ls.lostPackets, loggedLost)
++                                val cong = counterDelta(ls.congestionEvents, loggedCongestion)
+                                 loggedLost = ls.lostPackets
+                                 loggedCongestion = ls.congestionEvents
+                                 " · QUIC RTT ${ls.rttUs / 1000u} ms, finestra ${ls.cwndBytes / 1024u} KB, persi $lost, " +
+@@ -952,6 +957,32 @@ class PhantomHostSession(
+                                 loggedOverflows = overflows
+                                 loggedErrors = errors
+                             }
++                            // Perché il bitrate scende: dalla 1.6.2 una coda alta abbassa il bitrate solo se il collegamento non
++                            // consegna quanto si spedisce (sul 5G il jitter della radio la faceva scattare di continuo e, a
++                            // schermo fermo, portava il bitrate al minimo). Una riga solo quando le statistiche hanno tagliato.
++                            val cuts = try {
++                                phantomHost.rateCuts()
++                            } catch (_: Throwable) {
++                                null
++                            }
++                            if (cuts != null) {
++                                val statCuts = cuts.congestion.toLong() + cuts.heavyLoss.toLong()
++                                val spared = cuts.spared.toLong()
++                                if (statCuts != loggedRateCuts) {
++                                    val pace = cuts.deliveredPct?.let { pct ->
++                                        " · consegnato $pct% di quanto spedito" +
++                                            (cuts.deliveredKbps?.let { " (${"%.1f".format(java.util.Locale.ROOT, it.toLong() / 1000.0)} Mbps)" } ?: "")
++                                    } ?: ""
++                                    onLog(
++                                        "Bitrate ridotto dalle statistiche (ultimi 5 s): ${statCuts - loggedRateCuts} volte " +
++                                            "(in tutto ${cuts.congestion} per coda, ${cuts.heavyLoss} per perdite, ${cuts.drain} per svuotamenti) · " +
++                                            "allarmi della coda ignorati ${spared - loggedSpared}$pace · " +
++                                            "obiettivo ${"%.1f".format(java.util.Locale.ROOT, phantomHost.targetBitrateBps().toLong() / 1_000_000.0)} Mbps",
++                                    )
++                                    loggedSpared = spared
++                                }
++                                loggedRateCuts = statCuts
++                            }
+                             loggedSkipped = skipped
+                             loggedDrains = drained
+                             loggedStallDrains = stallDrained
+@@ -1120,3 +1151,6 @@ class PhantomHostSession(
+ 
+ /** Righe di log tenute per la diagnosi chiesta dall'iPhone. */
+ private const val MAX_LOG_LINES = 400
++
++/** Differenza fra due letture di un contatore che può anche scendere (somma dei percorsi P2P): mai sotto zero. */
++internal fun counterDelta(now: ULong, before: ULong): ULong = if (now >= before) now - before else 0uL
+diff --git a/core/crates/phantom-core/src/lib.rs b/core/crates/phantom-core/src/lib.rs
+index 3d1467e..8af8f3b 100644
+--- a/core/crates/phantom-core/src/lib.rs
++++ b/core/crates/phantom-core/src/lib.rs
+@@ -51,6 +51,8 @@ pub const DRAIN_FORGIVE_US: u64 = 20_000_000;
+ pub const STALL_LOOKBACK_US: u64 = 2_000_000;
+ /// Coda ferma per almeno questo tempo di fila = blocco del collegamento, non poca banda (µs).
+ pub const STALL_MIN_US: u64 = 250_000;
++/// Uno svuotamento che parte entro questo tempo da un keyframe troppo grande per la coda è colpa del keyframe (µs).
++pub const OVERSIZED_KEY_WINDOW_US: u64 = 1_500_000;
+ 
+ /// Pacchetti audio in attesa sul client: coda corta per evitare accumulo di latenza.
+ const MAX_PENDING_AUDIO: usize = 64;
+@@ -294,6 +296,10 @@ pub struct Host {
+     ramp_until_us: Option<u64>,
+     /// Ultimo svuotamento della coda visto da [`Host::on_queue_drain`].
+     last_drain_us: Option<u64>,
++    /// Ultimo keyframe spedito (orologio dell'host).
++    last_key_sent_us: Option<u64>,
++    /// Soglia massima della coda di invio (byte), dall'ultimo [`Host::plan_frame`].
++    queue_cap_bytes: usize,
+     /// Scarto alla sorgente quando la coda di invio del trasporto è troppo lunga.
+     dropper: SourceDropper,
+     /// Inizio dell'ultimo periodo di avvio dovuto a un ritorno dal background (non all'apertura).
+@@ -345,6 +351,8 @@ impl Host {
+             video_paused_until_us: None,
+             ramp_until_us: None,
+             last_drain_us: None,
++            last_key_sent_us: None,
++            queue_cap_bytes: 0,
+             dropper: SourceDropper::new(),
+             resume_started_us: None,
+             sent_total: 0,
+@@ -650,6 +658,8 @@ impl Host {
+         while self.queue_samples.front().is_some_and(|&(t, _, _)| now_us.saturating_sub(t) > STALL_LOOKBACK_US) {
+             self.queue_samples.pop_front();
+         }
++        self.rate.set_jitter_tolerant(link == LinkKind::P2pDirect);
++        self.queue_cap_bytes = capacity_bytes * 4 / 5;
+         let window_ms = if self.in_ramp(now_us) { pacing::RAMP_QUEUE_WINDOW_MS } else { link.queue_window_ms() };
+         let limit = self.dropper.limit_bytes(self.target_bitrate_bps(), window_ms, capacity_bytes * 4 / 5);
+         let drains = self.dropper.drains();
+@@ -657,9 +667,7 @@ impl Host {
+         if self.dropper.drains() > drains {
+             // coda oltre la soglia: congestione anche se il client non l'ha ancora vista (in P2P uno svuotamento
+             // isolato, o dovuto a un blocco della radio, non abbassa il bitrate)
+-            let forgiving = link != LinkKind::Lan;
+-            let stalled = forgiving && self.queue_stalled(now_us);
+-            self.on_queue_drain_cause(now_us, forgiving, stalled);
++            self.on_drain_started(now_us, link);
+             plan.drain_started = true;
+         }
+         if outcome.request_keyframe {
+@@ -673,8 +681,10 @@ impl Host {
+     /// trasporto a buttarne di più vecchi già in coda. Restituisce `true` se è partito uno svuotamento.
+     pub fn frame_sent(&mut self, now_us: u64, key: bool, bytes: usize, overflows: u32, link: LinkKind) -> bool {
+         self.sent_total = self.sent_total.saturating_add(bytes as u64);
++        self.rate.note_sent(now_us, self.video.payload_sent);
+         if key {
+             self.dropper.on_keyframe_sent(bytes);
++            self.last_key_sent_us = Some(now_us);
+         }
+         if overflows == 0 {
+             return false;
+@@ -683,14 +693,29 @@ impl Host {
+         let drains = self.dropper.drains();
+         self.dropper.on_queue_overflow();
+         if self.dropper.drains() > drains {
+-            let forgiving = link != LinkKind::Lan;
+-            let stalled = forgiving && self.queue_stalled(now_us);
+-            self.on_queue_drain_cause(now_us, forgiving, stalled);
++            self.on_drain_started(now_us, link);
+             return true;
+         }
+         false
+     }
+ 
++    /// È partito uno svuotamento: se segue un keyframe troppo grande per la coda è colpa sua (ogni keyframe farebbe
++    /// ripartire lo svuotamento: sul banco, a 19,5 Mbit/s dopo un ritorno dal background, 10 svuotamenti in 3 s e nessun
++    /// frame mostrato) e il bitrate scende subito quanto basta; altrimenti vedi [`Host::on_queue_drain_cause`].
++    fn on_drain_started(&mut self, now_us: u64, link: LinkKind) {
++        let after_key = self.last_key_sent_us.is_some_and(|t| now_us.saturating_sub(t) <= OVERSIZED_KEY_WINDOW_US);
++        if after_key
++            && self.queue_cap_bytes > 0
++            && self.rate.on_oversized_keyframe(now_us, self.dropper.last_key_bytes(), self.queue_cap_bytes)
++        {
++            self.last_drain_us = Some(now_us);
++            return;
++        }
++        let forgiving = link != LinkKind::Lan;
++        let stalled = forgiving && self.queue_stalled(now_us);
++        self.on_queue_drain_cause(now_us, forgiving, stalled);
++    }
++
+     /// `true` se negli ultimi [`STALL_LOOKBACK_US`] la coda di invio è rimasta ferma (piena e senza che uscisse quasi
+     /// nulla) per almeno [`STALL_MIN_US`] di fila: è un blocco del collegamento (la radio del 5G che si ferma, nessuna
+     /// conferma che torna), non una banda più bassa del bitrate. Con poca banda la coda cresce ma continua a uscire.
+@@ -727,6 +752,16 @@ impl Host {
+         self.dropper.drains()
+     }
+ 
++    /// Riduzioni del bitrate per motivo e falsi allarmi della coda ignorati (vedi [`rate::CutCounters`]).
++    pub fn rate_cuts(&self) -> rate::CutCounters {
++        self.rate.cut_counters()
++    }
++
++    /// Ultimo confronto fra spedito e consegnato del controllo del bitrate (vedi [`rate::Pace`]).
++    pub fn rate_pace(&self) -> Option<rate::Pace> {
++        self.rate.last_pace()
++    }
++
+     /// Svuotamenti dovuti a un blocco del collegamento (vedi [`Host::queue_stalled`]): non hanno abbassato il bitrate.
+     pub fn stall_drains(&self) -> u64 {
+         self.stall_drains
+@@ -819,7 +854,10 @@ impl Host {
+                     out.push(b);
+                 }
+             }
+-            Message::Nack { frame_id, missing } => out.extend(self.video.on_nack(now_us, frame_id, &missing)),
++            Message::Nack { frame_id, missing } => {
++                out.extend(self.video.on_nack(now_us, frame_id, &missing));
++                self.rate.note_sent(now_us, self.video.payload_sent);
++            }
+             Message::Stats(s) => {
+                 // in pausa e subito dopo il ritorno il giudizio sarebbe falsato: si osserva soltanto
+                 let quiet = self.video_paused_until_us.is_some() || self.in_ramp(now_us);
+diff --git a/core/crates/phantom-core/src/pacing.rs b/core/crates/phantom-core/src/pacing.rs
+index 481f415..31f43a4 100644
+--- a/core/crates/phantom-core/src/pacing.rs
++++ b/core/crates/phantom-core/src/pacing.rs
+@@ -144,6 +144,11 @@ impl SourceDropper {
+         self.last_key_bytes = bytes;
+     }
+ 
++    /// Dimensione dell'ultimo keyframe spedito (byte).
++    pub fn last_key_bytes(&self) -> usize {
++        self.last_key_bytes
++    }
++
+     fn start_drain(&mut self) {
+         self.draining = true;
+         self.waiting_key = false;
+diff --git a/core/crates/phantom-core/src/rate.rs b/core/crates/phantom-core/src/rate.rs
+index dc0d681..e90d715 100644
+--- a/core/crates/phantom-core/src/rate.rs
++++ b/core/crates/phantom-core/src/rate.rs
+@@ -13,6 +13,20 @@
+ //! - **tutto bene** = coda misurata e bassa: si può salire, anche se c'è qualche perdita;
+ //! - altrimenti si resta dove si è.
+ //!
++//! **Il passo della consegna (dalla 1.6.2).** L'host sa quanto ha spedito; il client dice quanto ha ricevuto. Sul 5G
++//! il RTT oscilla di decine di ms anche con il collegamento scarico (nei test della 1.6.1 l'HUD mostrava una «coda» di
++//! 12–29 ms a 1 Mbit/s) e la radio si blocca per qualche centinaio di ms: la coda da sola non basta più a dire
++//! «congestione». E l'encoder non riempie il bitrate: a schermo fermo non produce frame, quindi la velocità di consegna
++//! non misura la capacità. Prima ogni falso allarme della coda portava il bitrate a quella velocità (con lo schermo
++//! fermo, quasi zero) e il controllo restava al minimo per tutta la sessione. Ora, quando il confronto è possibile:
++//!
++//! - la coda alta è congestione solo se il collegamento **non consegna quanto si spedisce** (confronto su
++//!   [`PACE_WINDOW_US`], sfasato di un RTT), e non c'è stato un blocco (un intervallo fra due statistiche senza quasi
++//!   nulla consegnato mentre si spediva): a schermo fermo, durante un blocco o con la consegna al passo si resta;
++//! - la discesa va a poco meno della velocità di consegna misurata su tutta la finestra, non sugli ultimi 200 ms;
++//! - con la consegna al passo, poche perdite e una coda moderata (sotto [`QUEUE_JITTER_US`]) si sale anche se la coda
++//!   non è sotto [`QUEUE_LOW_US`]: è il jitter della radio, non una coda nostra.
++//!
+ //! Si parte basso e si sale in fretta («startup») finché non c'è congestione, così il RTT di riferimento viene misurato
+ //! a collegamento scarico; poi si sale piano e si scende in fretta. Il tetto serve perché sondare di continuo oltre la
+ //! capacità costerebbe caro: ogni frame perso obbliga a un keyframe e a circa 300 ms di immagine ferma. Si rialza piano
+@@ -20,6 +34,8 @@
+ //!
+ //! Il controllo completo (stima della banda, sonde, equità con altro traffico) è previsto nella fase 5.
+ 
++use std::collections::VecDeque;
++
+ use phantom_proto::{Stats, QUEUE_DELAY_UNKNOWN};
+ 
+ /// Perdite (frazione di frame) oltre le quali, con coda alta, si parla di congestione.
+@@ -71,6 +87,37 @@ pub const STALL_DECREASE_FACTOR: f64 = 0.85;
+ pub const STALL_CEILING_FACTOR: f64 = 0.95;
+ /// Il tetto si dimentica dopo questo tempo senza congestioni, ma mai prima di due intervalli di sonda (µs).
+ pub const CEILING_FORGET_US: u64 = 60_000_000;
++/// Finestra del confronto fra spedito e consegnato (µs). Abbastanza lunga da non scambiare per congestione i ritardi
++/// di qualche centinaio di ms della radio, abbastanza corta da accorgersi in fretta di una banda che manca.
++pub const PACE_WINDOW_US: u64 = 1_500_000;
++/// Il confronto vale solo su almeno questo tempo (µs).
++pub const PACE_MIN_WINDOW_US: u64 = 800_000;
++/// Consegnato sotto questa frazione dello spedito: il collegamento non tiene il passo (con la coda alta, congestione).
++pub const BEHIND_RATIO: f64 = 0.85;
++/// Come sopra quando oltre alla coda ci sono perdite di frame: le perdite per coda piena tolgono poco al consegnato.
++pub const BEHIND_RATIO_WITH_LOSS: f64 = 0.93;
++/// Per salire con una coda moderata il consegnato deve essere almeno questa frazione dello spedito.
++pub const STEADY_RATIO: f64 = 0.93;
++/// Coda sotto la quale, con la consegna al passo e poche perdite, si sale anche oltre [`QUEUE_LOW_US`] (µs): sul 5G il
++/// RTT oscilla di decine di ms anche a collegamento scarico.
++pub const QUEUE_JITTER_US: u32 = 35_000;
++/// Per salire con una coda moderata bisogna aver spedito almeno questa frazione dell'obiettivo: senza traffico il
++/// collegamento non ha dimostrato nulla.
++pub const CLIMB_MIN_LOAD: f64 = 0.5;
++/// Sotto questa frazione dell'obiettivo l'host è quasi fermo (schermo immobile): la coda non dice nulla su di noi.
++pub const IDLE_LOAD: f64 = 0.1;
++/// Un intervallo fra due statistiche in cui è arrivato meno di questa frazione di quanto era partito è un blocco del
++/// collegamento, non una banda più bassa (con poca banda la consegna rallenta ma non si ferma).
++pub const SILENCE_RATIO: f64 = 0.1;
++/// Per giudicare un blocco l'intervallo deve aver visto partire almeno tanti byte.
++const SILENCE_MIN_BYTES: u64 = 2_000;
++/// Quota massima della soglia della coda di invio che un keyframe può occupare (vedi
++/// [`RateController::on_oversized_keyframe`]).
++pub const KEY_QUEUE_SHARE: f64 = 0.6;
++/// Statistiche di fila (da 200 ms) con la coda alta oltre le quali è congestione anche con la consegna quasi al passo:
++/// superando di poco la capacità si consegna il 90–95% di quanto si spedisce, ma la coda cresce e resta. I ritardi
++/// della radio durano meno.
++pub const PERSISTENT_QUEUE_WINDOWS: u32 = 3;
+ 
+ /// Fase del controllo.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+@@ -95,6 +142,17 @@ pub enum Verdict {
+     Hold,
+ }
+ 
++impl Verdict {
++    /// Con pochi frame nella finestra l'unico giudizio che conta è la congestione: tutto il resto diventa `Hold`.
++    fn congestion_or_hold(self) -> Verdict {
++        if self == Verdict::Congested {
++            self
++        } else {
++            Verdict::Hold
++        }
++    }
++}
++
+ /// Giudica una finestra: `loss` è la frazione di frame persi, `queue_us` la coda misurata (`None` = non misurabile).
+ ///
+ /// Una coda misurata e bassa vince su tutto: se la coda è vuota, le perdite non vengono da un collegamento intasato e
+@@ -113,6 +171,87 @@ pub fn judge(loss: f64, queue_us: Option<u32>) -> Verdict {
+     }
+ }
+ 
++/// Perché il bitrate è sceso, per il log (contatori cumulativi).
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct CutCounters {
++    /// Riduzioni per congestione (coda alta e consegna che non tiene il passo, o coda alta che resta).
++    pub congestion: u32,
++    /// Riduzioni per perdite pesanti.
++    pub heavy_loss: u32,
++    /// Riduzioni per uno svuotamento della coda dell'host ([`RateController::on_send_stall`]).
++    pub drain: u32,
++    /// Statistiche con la coda alta che **non** hanno abbassato il bitrate, perché la consegna era al passo, il
++    /// collegamento era bloccato o l'host quasi fermo (schermo immobile): i falsi allarmi del jitter (dalla 1.6.2).
++    pub spared: u32,
++}
++
++/// Confronto fra quanto l'host ha spedito e quanto il client ha ricevuto in una finestra recente.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub struct Pace {
++    /// Velocità di invio (bit/s), sfasata di un RTT per confrontarla con quella di consegna.
++    pub sent_bps: u64,
++    /// Velocità di consegna (bit/s).
++    pub rx_bps: u64,
++    /// Nella finestra c'è stato un intervallo in cui non è arrivato quasi nulla mentre si spediva (blocco).
++    pub silence: bool,
++}
++
++impl Pace {
++    /// Consegnato / spedito.
++    pub fn ratio(&self) -> f64 {
++        if self.sent_bps == 0 {
++            1.0
++        } else {
++            self.rx_bps as f64 / self.sent_bps as f64
++        }
++    }
++}
++
++/// Come [`judge`], ma con il confronto fra spedito e consegnato (`pace`) e il bitrate attuale (`bitrate_bps`);
++/// `persistent` dice che la coda è alta da [`PERSISTENT_QUEUE_WINDOWS`] statistiche di fila. Senza confronto si
++/// comporta esattamente come [`judge`].
++///
++/// Con `jitter_tolerant` (P2P diretto, cioè 5G o un altro Wi-Fi) valgono tutte le regole del passo della consegna.
++/// Senza (LAN e relay, dove il RTT non oscilla per conto suo) la coda alta resta congestione come prima, salvo a schermo
++/// fermo e durante un blocco del collegamento, e si sale solo con la coda sotto [`QUEUE_LOW_US`].
++pub fn judge_paced(
++    loss: f64,
++    queue_us: Option<u32>,
++    pace: Option<Pace>,
++    bitrate_bps: u64,
++    persistent: bool,
++    jitter_tolerant: bool,
++) -> Verdict {
++    let (Some(q), Some(p)) = (queue_us, pace) else { return judge(loss, queue_us) };
++    let load = p.sent_bps as f64 / bitrate_bps.max(1) as f64;
++    let idle = load < IDLE_LOAD;
++    let lossy = loss >= LOSS_WITH_QUEUE;
++    let behind_ratio = if lossy { BEHIND_RATIO_WITH_LOSS } else { BEHIND_RATIO };
++    let behind = !idle && !p.silence && p.ratio() < behind_ratio;
++    if q >= QUEUE_ALONE_US || (q >= QUEUE_HIGH_US && lossy) {
++        // coda alta: congestione solo se il collegamento non consegna quanto spediamo, o se la coda resta alta senza
++        // blocchi mentre spediamo davvero
++        let strict = !jitter_tolerant && !idle && !p.silence;
++        if behind || strict || (persistent && !idle && !p.silence) {
++            return Verdict::Congested;
++        }
++        return if q >= QUEUE_LOW_US && loss >= LOSS_ALONE { Verdict::HeavyLoss } else { Verdict::Hold };
++    }
++    if q >= QUEUE_LOW_US && loss >= LOSS_ALONE {
++        return Verdict::HeavyLoss;
++    }
++    if q < QUEUE_LOW_US {
++        return Verdict::Fine;
++    }
++    // coda moderata: sul 5G è il jitter della radio; si sale se la consegna tiene il passo con un carico vero
++    let steady = !p.silence && p.ratio() >= STEADY_RATIO && load >= CLIMB_MIN_LOAD;
++    if jitter_tolerant && q < QUEUE_JITTER_US && !lossy && steady {
++        Verdict::Fine
++    } else {
++        Verdict::Hold
++    }
++}
++
+ /// Limiti del bitrate.
+ #[derive(Clone, Copy, Debug)]
+ pub struct RateConfig {
+@@ -159,6 +298,18 @@ pub struct RateController {
+     last_verdict: Verdict,
+     last_rx_rate_bps: Option<u64>,
+     ceiling: Option<Ceiling>,
++    /// Byte di payload spediti dall'host: (istante, totale), vedi [`RateController::note_sent`].
++    sent: VecDeque<(u64, u64)>,
++    /// Statistiche recenti: (istante sull'host, byte ricevuti dal client, byte spediti un RTT prima).
++    pace_samples: VecDeque<(u64, u64, u64)>,
++    /// Totale ricevuto dal client, senza il giro dei 32 bit del contatore.
++    rx_total: u64,
++    last_pace: Option<Pace>,
++    /// Statistiche di fila con la coda alta.
++    high_queue_streak: u32,
++    cuts: CutCounters,
++    /// Collegamento con il RTT che oscilla per conto suo (P2P diretto): vedi [`judge_paced`].
++    jitter_tolerant: bool,
+ }
+ 
+ impl RateController {
+@@ -177,7 +328,105 @@ impl RateController {
+             last_verdict: Verdict::Hold,
+             last_rx_rate_bps: None,
+             ceiling: None,
++            sent: VecDeque::new(),
++            pace_samples: VecDeque::new(),
++            rx_total: 0,
++            last_pace: None,
++            high_queue_streak: 0,
++            cuts: CutCounters::default(),
++            jitter_tolerant: false,
++        }
++    }
++
++    /// L'host ha consegnato al trasporto `total_bytes` byte di payload video dall'inizio (contatore cumulativo, come
++    /// `rx_bytes` del client: dati, parità e ritrasmissioni). Va chiamata dopo ogni frame e ogni ritrasmissione: abilita
++    /// il confronto fra spedito e consegnato (vedi [`judge_paced`]).
++    pub fn note_sent(&mut self, now_us: u64, total_bytes: u64) {
++        if self.sent.back().is_some_and(|&(_, b)| b == total_bytes) {
++            return;
++        }
++        self.sent.push_back((now_us, total_bytes));
++        while self.sent.len() > 2 && self.sent[1].0 + PACE_WINDOW_US + 2_000_000 < now_us {
++            self.sent.pop_front();
++        }
++    }
++
++    /// Byte spediti fino all'istante `t_us` (0 prima del primo invio).
++    fn sent_at(&self, t_us: u64) -> u64 {
++        self.sent.iter().take_while(|&&(t, _)| t <= t_us).last().map_or(0, |&(_, b)| b)
++    }
++
++    /// Il collegamento ha un RTT che oscilla per conto suo (P2P diretto, cioè 5G o un altro Wi-Fi): la coda alta da sola
++    /// non basta per scendere e si può salire con una coda moderata (vedi [`judge_paced`]).
++    pub fn set_jitter_tolerant(&mut self, tolerant: bool) {
++        self.jitter_tolerant = tolerant;
++    }
++
++    /// L'ultimo keyframe non sta nella coda di invio: è grande `key_bytes` e la coda ne regge `queue_limit_bytes`.
++    /// Ogni keyframe farebbe ripartire uno svuotamento, che ne chiede un altro: si scende subito al bitrate con cui
++    /// un keyframe occupa al massimo [`KEY_QUEUE_SHARE`] della coda (i keyframe crescono con il bitrate). Vale anche
++    /// nei primi secondi dopo il ritorno e per gli svuotamenti che non abbassano il bitrate. Restituisce `true` se il
++    /// bitrate è sceso.
++    pub fn on_oversized_keyframe(&mut self, now_us: u64, key_bytes: usize, queue_limit_bytes: usize) -> bool {
++        if key_bytes == 0 || (key_bytes as f64) <= queue_limit_bytes as f64 * KEY_QUEUE_SHARE {
++            return false;
++        }
++        let factor = queue_limit_bytes as f64 * KEY_QUEUE_SHARE / key_bytes as f64;
++        let next = ((self.bitrate_bps as f64 * factor) as u64).max(self.cfg.min_bps).min(self.bitrate_bps);
++        if next >= self.bitrate_bps {
++            return false;
++        }
++        self.phase = Phase::Steady;
++        self.decreases += 1;
++        self.cuts.drain += 1;
++        let probe_every_us =
++            self.ceiling.map_or(CEILING_PROBE_EVERY_US, |c| (c.probe_every_us * 2).min(CEILING_PROBE_MAX_US));
++        self.ceiling = Some(Ceiling { bps: next, last_move_us: now_us, last_congestion_us: now_us, probe_every_us });
++        self.bitrate_bps = next;
++        self.last_decrease_us = Some(now_us);
++        true
++    }
++
++    /// Riduzioni del bitrate per motivo e falsi allarmi ignorati (per il log).
++    pub fn cut_counters(&self) -> CutCounters {
++        self.cuts
++    }
++
++    /// Ultimo confronto fra spedito e consegnato, se c'è.
++    pub fn last_pace(&self) -> Option<Pace> {
++        self.last_pace
++    }
++
++    /// Aggiorna il confronto con una statistica arrivata a `now_us` (`rx_delta` byte nuovi, RTT recente `rtt_us`).
++    fn update_pace(&mut self, now_us: u64, rx_delta: u32, rtt_us: u32) {
++        if self.sent.is_empty() {
++            return;
++        }
++        self.rx_total = self.rx_total.saturating_add(u64::from(rx_delta));
++        // i byte ricevuti adesso sono partiti circa un RTT fa. Il RTT recente, code comprese: il confronto misura la
++        // portata (quanto passa), il ritardo lo misurano già i ping (la coda) e lo svuotamento della coda dell'host. Con
++        // il RTT di base gli episodi di ritardo della radio sul 5G sembrerebbero banda che manca.
++        let lag = u64::from(rtt_us).min(1_000_000);
++        let sent = self.sent_at(now_us.saturating_sub(lag));
++        self.pace_samples.push_back((now_us, self.rx_total, sent));
++        while self.pace_samples.len() > 2 && now_us.saturating_sub(self.pace_samples[1].0) >= PACE_WINDOW_US {
++            self.pace_samples.pop_front();
++        }
++        let &(t0, rx0, sent0) = self.pace_samples.front().expect("appena aggiunto");
++        let dt = now_us.saturating_sub(t0);
++        if dt < PACE_MIN_WINDOW_US {
++            self.last_pace = None;
++            return;
+         }
++        let silence = self.pace_samples.iter().zip(self.pace_samples.iter().skip(1)).any(|(a, b)| {
++            let out = b.2.saturating_sub(a.2);
++            out >= SILENCE_MIN_BYTES && (b.1.saturating_sub(a.1) as f64) < out as f64 * SILENCE_RATIO
++        });
++        self.last_pace = Some(Pace {
++            sent_bps: sent.saturating_sub(sent0) * 8 * 1_000_000 / dt,
++            rx_bps: self.rx_total.saturating_sub(rx0) * 8 * 1_000_000 / dt,
++            silence,
++        });
+     }
+ 
+     /// Bitrate che l'encoder dovrebbe usare adesso (bit/s).
+@@ -242,6 +491,7 @@ impl RateController {
+                 ((self.bitrate_bps as f64 * STALL_DECREASE_FACTOR) as u64).max(self.cfg.min_bps).min(self.bitrate_bps);
+             if next < self.bitrate_bps {
+                 self.decreases += 1;
++                self.cuts.drain += 1;
+             }
+             let ceiling = ((self.bitrate_bps as f64 * STALL_CEILING_FACTOR) as u64).max(next).min(self.cfg.max_bps);
+             let probe_every_us =
+@@ -263,6 +513,7 @@ impl RateController {
+         let dt = now_us.saturating_sub(prev.at_us);
+         self.last_rx_rate_bps =
+             (dt >= MIN_RATE_WINDOW_US).then(|| u64::from(cur.bytes.wrapping_sub(prev.bytes)) * 8 * 1_000_000 / dt);
++        self.update_pace(now_us, cur.bytes.wrapping_sub(prev.bytes), s.rtt_us);
+         Verdict::Hold
+     }
+ 
+@@ -275,18 +526,30 @@ impl RateController {
+         let dt = now_us.saturating_sub(prev.at_us);
+         self.last_rx_rate_bps =
+             (dt >= MIN_RATE_WINDOW_US).then(|| u64::from(cur.bytes.wrapping_sub(prev.bytes)) * 8 * 1_000_000 / dt);
++        self.update_pace(now_us, cur.bytes.wrapping_sub(prev.bytes), s.rtt_us);
+         let queue = (s.queue_delay_us != QUEUE_DELAY_UNKNOWN).then_some(s.queue_delay_us);
+         let total = ok.saturating_add(lost);
++        let loss = if total == 0 { 0.0 } else { f64::from(lost) / f64::from(total) };
++        let high = queue.is_some_and(|q| q >= QUEUE_ALONE_US || (q >= QUEUE_HIGH_US && loss >= LOSS_WITH_QUEUE));
++        self.high_queue_streak = if high { self.high_queue_streak.saturating_add(1) } else { 0 };
++        let persistent = self.high_queue_streak >= PERSISTENT_QUEUE_WINDOWS;
+         let v = if total < MIN_FRAMES {
+-            // finestra troppo povera di frame, ma una coda altissima conta lo stesso
+-            if queue.is_some_and(|q| q >= QUEUE_ALONE_US) {
+-                Verdict::Congested
+-            } else {
+-                Verdict::Hold
++            // finestra troppo povera di frame (schermo fermo o quasi): una coda altissima conta lo stesso, ma con il
++            // confronto solo se il collegamento non consegna quanto si spedisce
++            match (queue, self.last_pace) {
++                (Some(q), Some(p)) if q >= QUEUE_ALONE_US => {
++                    judge_paced(0.0, Some(q), Some(p), self.bitrate_bps, persistent, self.jitter_tolerant)
++                        .congestion_or_hold()
++                }
++                (Some(q), None) if q >= QUEUE_ALONE_US => Verdict::Congested,
++                _ => Verdict::Hold,
+             }
+         } else {
+-            judge(f64::from(lost) / f64::from(total), queue)
++            judge_paced(loss, queue, self.last_pace, self.bitrate_bps, persistent, self.jitter_tolerant)
+         };
++        if high && v != Verdict::Congested {
++            self.cuts.spared += 1;
++        }
+         self.apply(now_us, v)
+     }
+ 
+@@ -300,7 +563,17 @@ impl RateController {
+                     // con la coda a dimostrare che il collegamento è saturo, la velocità di consegna è la sua capacità:
+                     // si scende a poco meno di quella (ma al massimo della metà in un colpo, se la misura fosse
+                     // sporca); senza, o per perdite pesanti, di un passo fisso
+-                    let rx = if v == Verdict::Congested { self.last_rx_rate_bps } else { None };
++                    // con il confronto, la velocità di consegna di tutta la finestra (quella degli ultimi 200 ms, in
++                    // un blocco della radio o a schermo fermo, è quasi zero e porterebbe il bitrate al minimo)
++                    let rx = if v == Verdict::Congested {
++                        if self.jitter_tolerant {
++                            self.last_pace.map(|p| p.rx_bps).or(self.last_rx_rate_bps)
++                        } else {
++                            self.last_rx_rate_bps
++                        }
++                    } else {
++                        None
++                    };
+                     let target = match rx {
+                         Some(r) => {
+                             ((r as f64 * RX_RATE_FACTOR) as u64).max((self.bitrate_bps as f64 * MAX_CUT_FACTOR) as u64)
+@@ -310,6 +583,11 @@ impl RateController {
+                     let next = target.min(self.bitrate_bps).max(self.cfg.min_bps);
+                     if next < self.bitrate_bps {
+                         self.decreases += 1;
++                        if v == Verdict::Congested {
++                            self.cuts.congestion += 1;
++                        } else {
++                            self.cuts.heavy_loss += 1;
++                        }
+                     }
+                     if v == Verdict::Congested {
+                         let bps = rx.map_or((self.bitrate_bps as f64 * CEILING_FACTOR) as u64, |r| {
+@@ -685,4 +963,162 @@ mod tests {
+         c.set_max_bps(1);
+         assert_eq!(c.max_bps(), 3_000_000, "mai sotto il minimo");
+     }
++
++    /// Come `Feeder`, ma l'host dice anche quanto ha spedito (dalla 1.6.2): ogni 200 ms `sent_bps` spediti e `rx_bps`
++    /// consegnati, 6 frame.
++    struct PacedFeeder {
++        t: u64,
++        ok: u32,
++        rx: u32,
++        sent: u64,
++    }
++    impl PacedFeeder {
++        fn new() -> Self {
++            PacedFeeder { t: 0, ok: 0, rx: 0, sent: 0 }
++        }
++        fn feed(&mut self, c: &mut RateController, queue_us: u32, sent_bps: u64, rx_bps: u64) -> Verdict {
++            for k in 1..=4 {
++                // invii distribuiti nella finestra
++                c.note_sent(self.t + k * 50_000, self.sent + sent_bps / 8 / 20 * k);
++            }
++            self.t += 200_000;
++            self.sent += sent_bps / 8 / 5;
++            self.ok += 6;
++            self.rx = self.rx.wrapping_add((rx_bps / 8 / 5) as u32);
++            let s = Stats {
++                rx_bytes: self.rx,
++                frames_ok: self.ok,
++                frames_lost: 0,
++                frames_fec: 0,
++                queue_delay_us: queue_us,
++                rtt_us: 20_000,
++            };
++            c.on_stats(self.t, &s)
++        }
++    }
++
++    fn paced(start: u64) -> RateController {
++        let mut c = RateController::new(RateConfig { start_bps: start, min_bps: 1_000_000, max_bps: 20_000_000 });
++        c.phase = Phase::Steady;
++        c.set_jitter_tolerant(true);
++        c
++    }
++
++    #[test]
++    fn jitter_alarms_with_delivery_at_pace_do_not_cut() {
++        // 5G della 1.6.1: la coda salta oltre 60 ms una statistica ogni tanto, ma il collegamento consegna tutto
++        let mut c = paced(8_000_000);
++        let mut f = PacedFeeder::new();
++        // nei primi 0,8 s il confronto non c'è ancora e valgono le regole di prima
++        for _ in 0..5 {
++            f.feed(&mut c, 20_000, 8_000_000, 8_000_000);
++        }
++        for i in 0..60 {
++            let q = if i % 4 == 0 { 90_000 } else { 20_000 };
++            f.feed(&mut c, q, 8_000_000, 8_000_000);
++        }
++        assert_eq!(c.decreases(), 0);
++        assert!(c.cut_counters().spared >= 10, "allarmi ignorati: {:?}", c.cut_counters());
++        assert!(c.bitrate_bps() > 8_000_000, "con la consegna al passo e coda moderata si sale: {}", c.bitrate_bps());
++    }
++
++    #[test]
++    fn a_still_screen_does_not_drag_the_rate_to_the_minimum() {
++        // schermo fermo: l'encoder non produce nulla, la coda (jitter) a tratti è alta. Prima: bitrate al minimo
++        let mut c = paced(10_000_000);
++        let mut f = PacedFeeder::new();
++        for _ in 0..10 {
++            f.feed(&mut c, 5_000, 10_000_000, 10_000_000);
++        }
++        for i in 0..50 {
++            let q = if i % 2 == 0 { 80_000 } else { 30_000 };
++            f.feed(&mut c, q, 50_000, 40_000);
++        }
++        assert!(c.bitrate_bps() >= 10_000_000, "bitrate {}", c.bitrate_bps());
++    }
++
++    #[test]
++    fn a_link_that_delivers_half_of_what_is_sent_is_congestion() {
++        let mut c = paced(10_000_000);
++        let mut f = PacedFeeder::new();
++        for _ in 0..10 {
++            f.feed(&mut c, 5_000, 10_000_000, 10_000_000);
++        }
++        let mut v = Verdict::Hold;
++        for _ in 0..8 {
++            v = f.feed(&mut c, 80_000, 10_000_000, 5_000_000);
++            if v == Verdict::Congested {
++                break;
++            }
++        }
++        assert_eq!(v, Verdict::Congested);
++        // si scende vicino alla consegna della finestra lunga, non a quella degli ultimi 200 ms
++        assert!((4_000_000..=7_500_000).contains(&c.bitrate_bps()), "bitrate {}", c.bitrate_bps());
++        assert_eq!(c.cut_counters().congestion, 1);
++    }
++
++    #[test]
++    fn a_radio_stall_is_not_congestion() {
++        let mut c = paced(10_000_000);
++        let mut f = PacedFeeder::new();
++        for _ in 0..10 {
++            f.feed(&mut c, 5_000, 10_000_000, 10_000_000);
++        }
++        // 600 ms senza consegne, coda alle stelle, poi l'arretrato arriva tutto insieme
++        for _ in 0..3 {
++            f.feed(&mut c, 400_000, 10_000_000, 0);
++        }
++        f.feed(&mut c, 300_000, 10_000_000, 40_000_000);
++        f.feed(&mut c, 100_000, 10_000_000, 10_000_000);
++        assert_eq!(c.decreases(), 0, "bitrate {}", c.bitrate_bps());
++    }
++
++    #[test]
++    fn a_queue_that_stays_high_is_congestion_even_at_pace() {
++        // poco oltre la capacità: si consegna il 95% ma la coda resta alta
++        let mut c = paced(10_000_000);
++        let mut f = PacedFeeder::new();
++        for _ in 0..10 {
++            f.feed(&mut c, 5_000, 10_000_000, 10_000_000);
++        }
++        let mut cut_after = None;
++        for i in 0..10 {
++            if f.feed(&mut c, 70_000, 10_000_000, 9_500_000) == Verdict::Congested {
++                cut_after = Some(i + 1);
++                break;
++            }
++        }
++        assert_eq!(cut_after, Some(PERSISTENT_QUEUE_WINDOWS as usize));
++        assert!(c.bitrate_bps() < 10_000_000);
++    }
++
++    #[test]
++    fn without_sent_bytes_the_old_rules_apply() {
++        // un host che non chiama `note_sent` (o una versione vecchia del banco) si comporta come prima
++        assert_eq!(judge_paced(0.0, Some(70_000), None, 5_000_000, false, true), Verdict::Congested);
++        assert_eq!(judge_paced(0.0, Some(20_000), None, 5_000_000, false, true), Verdict::Hold);
++        let p = Pace { sent_bps: 5_000_000, rx_bps: 5_000_000, silence: false };
++        assert_eq!(judge_paced(0.0, Some(70_000), Some(p), 5_000_000, false, true), Verdict::Hold);
++        assert_eq!(judge_paced(0.0, Some(20_000), Some(p), 5_000_000, false, true), Verdict::Fine);
++        assert_eq!(judge_paced(0.0, Some(70_000), Some(p), 5_000_000, true, true), Verdict::Congested);
++        // LAN e relay: la coda alta resta congestione (salvo schermo fermo e blocchi), niente salita con il jitter
++        assert_eq!(judge_paced(0.0, Some(70_000), Some(p), 5_000_000, false, false), Verdict::Congested);
++        assert_eq!(judge_paced(0.0, Some(20_000), Some(p), 5_000_000, false, false), Verdict::Hold);
++        let still = Pace { sent_bps: 100_000, rx_bps: 0, silence: false };
++        assert_eq!(judge_paced(0.0, Some(70_000), Some(still), 5_000_000, false, false), Verdict::Hold);
++        let stall = Pace { silence: true, ..p };
++        assert_eq!(judge_paced(0.0, Some(70_000), Some(stall), 5_000_000, false, false), Verdict::Hold);
++    }
++
++    #[test]
++    fn a_keyframe_bigger_than_the_queue_lowers_the_rate_at_once() {
++        let mut c = paced(19_500_000);
++        // keyframe da 487 KB con una coda da 410 KB: si scende finché un keyframe ne occupa al massimo il 60%
++        assert!(c.on_oversized_keyframe(1_000_000, 487_000, 410_000));
++        let expected = (19_500_000.0 * 410_000.0 * KEY_QUEUE_SHARE / 487_000.0) as u64;
++        assert_eq!(c.bitrate_bps(), expected);
++        assert_eq!(c.ceiling_bps(), Some(expected));
++        // un keyframe che ci sta non cambia nulla
++        assert!(!c.on_oversized_keyframe(2_000_000, 200_000, 410_000));
++    }
+ }
+diff --git a/core/crates/phantom-core/tests/e2e_transport.rs b/core/crates/phantom-core/tests/e2e_transport.rs
+index 1af9581..7207b41 100644
+--- a/core/crates/phantom-core/tests/e2e_transport.rs
++++ b/core/crates/phantom-core/tests/e2e_transport.rs
+@@ -23,7 +23,9 @@ struct Scenario {
+     name: &'static str,
+     link: LinkConfig,
+     back: LinkConfig,
+-    events: Vec<(u64, LinkConfig)>,
++    events: LinkEvents,
++    /// Eventi sul ritorno (iPhone → host: ping, statistiche e conferme del trasporto).
++    back_events: LinkEvents,
+     kind: LinkKind,
+     fps: u64,
+     seconds: u64,
+@@ -37,6 +39,20 @@ struct Scenario {
+     use_floor: bool,
+     /// In P2P, minimo permanente del trasporto legato al bitrate obiettivo (dalla 1.6.1, come `send_frame_via`).
+     p2p_floor: bool,
++    /// Contenuto come lo schermo di un telefono: a tratti fermo (l'encoder con input da Surface non produce frame),
++    /// a tratti con piccoli cambiamenti, a tratti in movimento. `false`: l'encoder riempie sempre il bitrate obiettivo.
++    phone_content: bool,
++}
++
++/// Stato del contenuto dello schermo (vedi `Scenario::phone_content`).
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum Content {
++    /// Niente cambia: nessun frame.
++    Still,
++    /// Piccoli cambiamenti (cursore, orologio, animazioni piccole): frame piccoli, pochi al secondo.
++    Light,
++    /// Scorrimento, video, gioco: l'encoder usa tutto il bitrate.
++    Moving,
+ }
+ 
+ /// Numeri di una prova.
+@@ -108,6 +124,16 @@ fn run(sc: &Scenario, seed: u64) -> Outcome {
+     let mut events = sc.events.clone();
+     let mut floor_for: Option<u64> = None;
+     events.sort_by_key(|e| e.0);
++    let mut back_events = sc.back_events.clone();
++    back_events.sort_by_key(|e| e.0);
++    let mut next_back = 0usize;
++    let mut cur_back = sc.back.clone();
++    let mut ack_rng = Rng::new(seed ^ 0xACC);
++    let mut content_rng = Rng::new(seed ^ 0xC0_7E);
++    let mut content = Content::Moving;
++    let mut content_until = 0u64;
++    let mut last_light = 0u64;
++    let mut last_ack_at = 0u64;
+ 
+     let mut t = 0u64;
+     while t < end {
+@@ -115,6 +141,11 @@ fn run(sc: &Scenario, seed: u64) -> Outcome {
+             sim.set_config(Dir::AtoB, events[next_event].1.clone());
+             next_event += 1;
+         }
++        while next_back < back_events.len() && back_events[next_back].0 <= t {
++            cur_back = back_events[next_back].1.clone();
++            sim.set_config(Dir::BtoA, cur_back.clone());
++            next_back += 1;
++        }
+         sim.advance_to(t);
+ 
+         // iPhone: background e ritorno
+@@ -155,14 +186,45 @@ fn run(sc: &Scenario, seed: u64) -> Outcome {
+                 sender.set_floor(host.target_bitrate_bps() * 5 / 4, start + phantom_core::RAMP_GRACE_US);
+             }
+         }
++        if sc.phone_content && t >= content_until {
++            // tratti da ~1–6 s: fermo 40%, leggero 25%, in movimento 35%
++            let r = content_rng.next_f64();
++            content = if r < 0.40 {
++                Content::Still
++            } else if r < 0.65 {
++                Content::Light
++            } else {
++                Content::Moving
++            };
++            content_until = t + 1_000_000 + content_rng.up_to(5_000_000);
++        }
+         while t >= next_frame {
+             let bps = host.target_bitrate_bps();
++            // schermo fermo: l'encoder non produce nulla (salvo un keyframe chiesto); leggero: ~5 frame piccoli al secondo
++            let produce = match content {
++                Content::Moving => true,
++                Content::Light => next_frame.saturating_sub(last_light) >= 200_000,
++                Content::Still => false,
++            } || host.wants_keyframe(t);
++            if !produce {
++                next_frame += frame_us;
++                continue;
++            }
++            if content == Content::Light {
++                last_light = next_frame;
++            }
+             if !in_pause(&sc.pauses, next_frame) && next_frame >= 5_000_000 {
+                 targets.push((next_frame, bps));
+             }
+             let key = host.wants_keyframe(t);
+             let avg = (bps / sc.fps / 8) as f64;
+-            let size = if key { (avg * 6.0).max(6_000.0) } else { avg * (0.6 + rng.next_f64() * 0.8) };
++            let size = if key {
++                (avg * 6.0).max(6_000.0)
++            } else if content == Content::Light {
++                (avg * 0.1).max(400.0)
++            } else {
++                avg * (0.6 + rng.next_f64() * 0.8)
++            };
+             let plan = host.plan_frame(t, key, sender.queued_bytes(), sender.capacity(), sc.kind);
+             if !plan.paused {
+                 encoded += 1;
+@@ -204,7 +266,14 @@ fn run(sc: &Scenario, seed: u64) -> Outcome {
+         }
+         while let Some((arr, wire)) = sim.recv(Dir::AtoB) {
+             let id = u64::from_be_bytes(wire[..8].try_into().expect("id"));
+-            acks.push(Reverse((arr + sc.back.base_delay_us, id)));
++            // le conferme fanno la strada del ritorno: con eventi sul ritorno ne subiscono ritardi e jitter (in ordine)
++            let ack_at = if back_events.is_empty() {
++                arr + sc.back.base_delay_us
++            } else {
++                (arr + cur_back.base_delay_us + ack_rng.up_to(cur_back.jitter_us)).max(last_ack_at)
++            };
++            last_ack_at = ack_at;
++            acks.push(Reverse((ack_at, id)));
+             for r in client.on_datagram(arr, &wire[8..]) {
+                 sim.send(Dir::BtoA, r);
+             }
+@@ -231,9 +300,10 @@ fn run(sc: &Scenario, seed: u64) -> Outcome {
+         }
+         if std::env::var_os("PHANTOM_TIMELINE").is_some() && t.is_multiple_of(1_000_000) && t > 0 {
+             println!(
+-                "  t={:>3}s obiettivo {:>5.1} Mbit/s · stima trasporto {:>5.1} · finestra {:>6} B · coda {:>6} B · svuotamenti {} · saltati {} · consegnati {} · datagrammi {} ritrasmessi {} parità 1:{} · persi rete {}",
++                "  t={:>3}s obiettivo {:>5.1} Mbit/s · coda vista {:>4} ms · stima trasporto {:>5.1} · finestra {:>6} B · coda {:>6} B · svuotamenti {} · saltati {} · consegnati {} · datagrammi {} ritrasmessi {} parità 1:{} · persi rete {}",
+                 t / 1_000_000,
+                 host.target_bitrate_bps() as f64 / 1e6,
++                client.queue_delay_us(t).map_or(-1, |q| (q / 1000) as i64),
+                 sender.bw_estimate_bps().unwrap_or(0) as f64 / 1e6,
+                 sender.window(t),
+                 sender.queued_bytes(),
+@@ -353,6 +423,7 @@ fn cellular(seconds: u64) -> Scenario {
+         events: stalls(&link, 6_000_000, 6_000_000, 400_000, seconds * 1_000_000),
+         link,
+         back,
++        back_events: Vec::new(),
+         kind: LinkKind::P2pDirect,
+         fps: 30,
+         seconds,
+@@ -362,6 +433,7 @@ fn cellular(seconds: u64) -> Scenario {
+         pauses: Vec::new(),
+         use_floor: true,
+         p2p_floor: true,
++        phone_content: false,
+     }
+ }
+ 
+@@ -390,6 +462,7 @@ fn slow_relay(seconds: u64) -> Scenario {
+         link,
+         back,
+         events: Vec::new(),
++        back_events: Vec::new(),
+         kind: LinkKind::Relay,
+         fps: 30,
+         seconds,
+@@ -399,6 +472,7 @@ fn slow_relay(seconds: u64) -> Scenario {
+         pauses: Vec::new(),
+         use_floor: true,
+         p2p_floor: true,
++        phone_content: false,
+     }
+ }
+ 
+@@ -418,6 +492,7 @@ fn home_wifi(seconds: u64) -> Scenario {
+         events: stalls(&link, 8_000_000, 8_000_000, 300_000, seconds * 1_000_000),
+         link,
+         back,
++        back_events: Vec::new(),
+         kind: LinkKind::Lan,
+         fps: 60,
+         seconds,
+@@ -427,6 +502,7 @@ fn home_wifi(seconds: u64) -> Scenario {
+         pauses: Vec::new(),
+         use_floor: true,
+         p2p_floor: true,
++        phone_content: false,
+     }
+ }
+ 
+@@ -445,6 +521,7 @@ fn congested_lan(seconds: u64) -> Scenario {
+         link,
+         back,
+         events: Vec::new(),
++        back_events: Vec::new(),
+         kind: LinkKind::Lan,
+         fps: 60,
+         seconds,
+@@ -454,6 +531,7 @@ fn congested_lan(seconds: u64) -> Scenario {
+         pauses: Vec::new(),
+         use_floor: true,
+         p2p_floor: true,
++        phone_content: false,
+     }
+ }
+ 
+@@ -475,6 +553,7 @@ fn cellular_lossy(seconds: u64) -> Scenario {
+         events: stalls(&link, 5_000_000, 5_000_000, 700_000, seconds * 1_000_000),
+         link,
+         back,
++        back_events: Vec::new(),
+         kind: LinkKind::P2pDirect,
+         fps: 30,
+         seconds,
+@@ -484,6 +563,7 @@ fn cellular_lossy(seconds: u64) -> Scenario {
+         pauses: Vec::new(),
+         use_floor: true,
+         p2p_floor: true,
++        phone_content: false,
+     }
+ }
+ 
+@@ -504,6 +584,79 @@ fn home_p2p(seconds: u64) -> Scenario {
+         events: stalls(&link, 8_000_000, 8_000_000, 300_000, seconds * 1_000_000),
+         link,
+         back,
++        back_events: Vec::new(),
++        kind: LinkKind::P2pDirect,
++        fps: 30,
++        seconds,
++        start_bps: 6_000_000,
++        min_bps: 1_000_000,
++        max_bps: 20_000_000,
++        pauses: Vec::new(),
++        use_floor: true,
++        p2p_floor: true,
++        phone_content: false,
++    }
++}
++
++/// Eventi su un collegamento: (istante in µs, nuova configurazione).
++type LinkEvents = Vec<(u64, LinkConfig)>;
++
++/// Episodi della radio cellulare: ritardi in più su andata e ritorno che durano qualche centinaio di ms (lo
++/// scheduler e i cicli di risparmio della radio, che a bitrate basso intervengono più spesso) e blocchi più lunghi. Il
++/// ritardo in più scende a gradini da 25 ms; il collegamento è FIFO, quindi nessuno sorpassa.
++fn radio_episodes(link: &LinkConfig, back: &LinkConfig, seconds: u64, seed: u64) -> (LinkEvents, LinkEvents) {
++    let mut rng = Rng::new(seed);
++    let (mut fwd, mut rev) = (Vec::new(), Vec::new());
++    let end = seconds * 1_000_000;
++    let mut t = 1_500_000u64;
++    while t < end {
++        // un blocco vero ogni ~8 s in media, altrimenti un episodio di ritardo
++        let stall = rng.chance(0.15);
++        let (extra, dur) = if stall {
++            (400_000 + rng.up_to(800_000), 400_000 + rng.up_to(800_000))
++        } else {
++            (30_000 + rng.up_to(150_000), 150_000 + rng.up_to(450_000))
++        };
++        // il ritardo può cadere sull'andata, sul ritorno o su entrambi
++        let which = rng.up_to(3);
++        let steps = (extra / 25_000).max(1);
++        for s in 0..=steps {
++            let at = t + dur * s / steps;
++            let e = extra.saturating_sub(s * 25_000).min(extra);
++            let e = if s == steps { 0 } else { e };
++            if which != 1 {
++                fwd.push((at, LinkConfig { base_delay_us: link.base_delay_us + e, ..link.clone() }));
++            }
++            if which != 0 {
++                rev.push((at, LinkConfig { base_delay_us: back.base_delay_us + e, ..back.clone() }));
++            }
++        }
++        t += dur + 300_000 + rng.up_to(2_400_000);
++    }
++    (fwd, rev)
++}
++
++/// 5G come nei test della 1.6.1 (05–07/12): RTT 45–150 ms che oscilla di continuo anche a 1 Mbit/s (l'HUD dava una
++/// «coda» stabile di 12–29 ms), blocchi da mezzo secondo e più, poche perdite; la banda c'è (ogni sessione parte a
++/// 10–14,6 Mbit/s per 5–30 s senza perdite), ma il bitrate è rimasto a 1,0 Mbit/s per quasi tutto il tempo.
++fn cellular_dec(seconds: u64) -> Scenario {
++    let link = LinkConfig {
++        base_delay_us: 22_000,
++        jitter_us: 12_000,
++        loss: 0.002,
++        bandwidth_bps: Some(30_000_000),
++        queue_bytes: 768 * 1024,
++        ..LinkConfig::ideal()
++    };
++    // l'uplink del 5G (richiesta e assegnazione dello slot) aggiunge 0–50 ms a ogni pacchetto dell'iPhone
++    let back = LinkConfig { base_delay_us: 22_000, jitter_us: 50_000, ..LinkConfig::ideal() };
++    let (events, back_events) = radio_episodes(&link, &back, seconds, 0x5_6D);
++    Scenario {
++        name: "5G reale (05–07/12)",
++        link,
++        back,
++        events,
++        back_events,
+         kind: LinkKind::P2pDirect,
+         fps: 30,
+         seconds,
+@@ -513,6 +666,7 @@ fn home_p2p(seconds: u64) -> Scenario {
+         pauses: Vec::new(),
+         use_floor: true,
+         p2p_floor: true,
++        phone_content: true,
+     }
+ }
+ 
+@@ -520,6 +674,7 @@ fn home_p2p(seconds: u64) -> Scenario {
+ #[ignore]
+ fn transport_report() {
+     for sc in [
++        cellular_dec(120),
+         cellular(90),
+         cellular_with_pauses(100),
+         cellular_lossy(90),
+@@ -530,6 +685,10 @@ fn transport_report() {
+     ] {
+         report(sc.name, &average(&sc, 1..4));
+     }
++    for sc in [home_wifi(60), home_p2p(60), slow_relay(60), congested_lan(40)] {
++        let name = format!("{}, schermo da telefono", sc.name);
++        report(&name, &average(&Scenario { phone_content: true, ..sc }, 1..4));
++    }
+     for sc in [cellular_lossy(90), home_p2p(60)] {
+         let name = format!("{}, senza minimo P2P", sc.name);
+         report(&name, &average(&Scenario { p2p_floor: false, ..sc }, 1..4));
+@@ -546,6 +705,7 @@ fn transport_timeline() {
+         Ok("5g") => cellular(40),
+         Ok("5g-perdite") => cellular_lossy(40),
+         Ok("casa-p2p") => home_p2p(40),
++        Ok("5g-reale") => cellular_dec(60),
+         _ => cellular_with_pauses(60),
+     };
+     report(sc.name, &run(&sc, 1));
+@@ -607,9 +767,31 @@ fn lossy_p2p_is_not_strangled_by_the_transport() {
+         let without = average(&Scenario { p2p_floor: false, ..sc.clone() }, 1..3);
+         report(&format!("{} con minimo", sc.name), &with);
+         report(&format!("{} senza minimo", sc.name), &without);
+-        assert!(without.avg_target_bps < 3_000_000.0, "il banco riproduce i log: {:.1}", without.avg_target_bps / 1e6);
++        // senza il minimo il banco riproduceva i log del 02/12 (1,1 e 1,4 Mbit/s); dalla 1.6.2 il controllo del bitrate
++        // regge un po' meglio anche senza, ma il minimo resta decisivo
++        assert!(without.avg_target_bps < 4_000_000.0, "senza minimo: {:.1}", without.avg_target_bps / 1e6);
+         assert!(with.avg_target_bps >= 8_000_000.0, "bitrate {:.1}", with.avg_target_bps / 1e6);
+         assert!(with.frames_delivered > without.frames_delivered);
+-        assert!(with.latency_p50_ms < without.latency_p50_ms);
++        // senza minimo a volte non arriva quasi nulla e la latenza non è nemmeno calcolabile (NaN)
++        assert!(without.latency_p50_ms.is_nan() || with.latency_p50_ms < without.latency_p50_ms);
+     }
+ }
++
++/// 5G dei test della 1.6.1 (jitter della radio sull'uplink, contenuto da telefono con lo schermo spesso fermo): con la
++/// 1.6.1 il bitrate scendeva al minimo come nei log (1,6 Mbit/s medi sul banco, 1,0 nella realtà); dalla 1.6.2 la coda
++/// alta abbassa il bitrate solo se il collegamento non consegna quanto si spedisce.
++#[test]
++fn jittery_cellular_with_a_phone_screen_is_not_stuck_at_the_minimum() {
++    let o = average(&cellular_dec(90), 1..3);
++    report("5G reale", &o);
++    assert!(o.avg_target_bps >= 8_000_000.0, "bitrate {:.1}", o.avg_target_bps / 1e6);
++    assert!(o.share_above_720p > 0.6, "sopra la soglia di 720p per il {:.0}%", o.share_above_720p * 100.0);
++    assert!(o.keyframes <= 12, "keyframe {}", o.keyframes);
++    // LAN e relay con lo stesso contenuto: niente code lunghe in cambio
++    let wifi = average(&Scenario { phone_content: true, ..home_wifi(40) }, 1..3);
++    report("Wi-Fi, schermo da telefono", &wifi);
++    assert!(wifi.avg_target_bps >= 10_000_000.0, "bitrate {:.1}", wifi.avg_target_bps / 1e6);
++    assert!(wifi.latency_p50_ms < 20.0);
++    let relay = average(&slow_relay(40), 1..3);
++    assert!(relay.latency_p50_ms < 260.0, "latenza relay {:.0} ms", relay.latency_p50_ms);
++}
+diff --git a/core/crates/phantom-ffi/src/lib.rs b/core/crates/phantom-ffi/src/lib.rs
+index 799975a..ed114ac 100644
+--- a/core/crates/phantom-ffi/src/lib.rs
++++ b/core/crates/phantom-ffi/src/lib.rs
+@@ -499,6 +499,23 @@ pub struct FrameSendReport {
+     pub request_keyframe: bool,
+ }
+ 
++/// Perché il bitrate è sceso (contatori cumulativi) e ultimo confronto fra spedito e consegnato, per il log.
++#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
++pub struct RateCuts {
++    /// Riduzioni per congestione.
++    pub congestion: u32,
++    /// Riduzioni per perdite pesanti.
++    pub heavy_loss: u32,
++    /// Riduzioni per svuotamento della coda dell'host.
++    pub drain: u32,
++    /// Allarmi della coda ignorati (consegna al passo, blocco della radio o schermo fermo).
++    pub spared: u32,
++    /// Consegnato / spedito nell'ultima finestra, in percento (`None` se non misurabile).
++    pub delivered_pct: Option<u32>,
++    /// Velocità di consegna nell'ultima finestra (kbit/s), se misurabile.
++    pub delivered_kbps: Option<u32>,
++}
++
+ /// Contatori dell'host.
+ #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+ pub struct HostCounters {
+@@ -801,6 +818,22 @@ impl PhantomHost {
+         lock(&self.inner).host.stall_drains()
+     }
+ 
++    /// Riduzioni del bitrate per motivo e falsi allarmi della coda ignorati, con l'ultimo confronto fra spedito e
++    /// consegnato: servono al log per capire perché il bitrate scende (o perché non è sceso).
++    pub fn rate_cuts(&self) -> RateCuts {
++        let g = lock(&self.inner);
++        let c = g.host.rate_cuts();
++        let pace = g.host.rate_pace();
++        RateCuts {
++            congestion: c.congestion,
++            heavy_loss: c.heavy_loss,
++            drain: c.drain,
++            spared: c.spared,
++            delivered_pct: pace.map(|p| (p.ratio() * 100.0).round().clamp(0.0, 1000.0) as u32),
++            delivered_kbps: pace.map(|p| (p.rx_bps / 1000).min(u64::from(u32::MAX)) as u32),
++        }
++    }
++
+     /// Chiede un keyframe dal lato host (vale la distanza minima tra keyframe): lo si legge poi da
+     /// [`PhantomHost::wants_keyframe`].
+     pub fn request_keyframe(&self) {
+diff --git a/core/crates/phantom-video/src/lib.rs b/core/crates/phantom-video/src/lib.rs
+index 659f7e6..5edc5c1 100644
+--- a/core/crates/phantom-video/src/lib.rs
++++ b/core/crates/phantom-video/src/lib.rs
+@@ -157,6 +157,9 @@ pub struct VideoSender {
+     pub retransmitted: u64,
+     /// Frammenti la cui ritrasmissione è stata negata per il budget.
+     pub retransmit_denied: u64,
++    /// Byte di payload (dati, parità e ritrasmissioni) consegnati al trasporto finora: si contano come li conta il
++    /// client nelle statistiche (`rx_bytes`), così l'host può confrontare quanto ha spedito con quanto è arrivato.
++    pub payload_sent: u64,
+     last_frame_us: Option<u64>,
+     rate_bytes_per_s: f64,
+     tokens: f64,
+@@ -179,6 +182,7 @@ impl VideoSender {
+             cache_frames: cache_frames.max(1),
+             retransmitted: 0,
+             retransmit_denied: 0,
++            payload_sent: 0,
+             last_frame_us: None,
+             rate_bytes_per_s: 0.0,
+             tokens: RETX_BUCKET_BYTES / 2.0,
+@@ -196,6 +200,7 @@ impl VideoSender {
+     pub fn send_frame(&mut self, frame: &EncodedFrame<'_>) -> Vec<Vec<u8>> {
+         let fp = fragment(frame, self.frag_size, self.fec_group);
+         let out: Vec<Vec<u8>> = (0..fp.len()).filter_map(|i| fp.datagram(i, self.header(), false)).collect();
++        self.payload_sent += fp.pieces.iter().map(|p| p.payload.len() as u64).sum::<u64>();
+         // velocità di invio recente (media mobile), per dimensionare il budget delle ritrasmissioni
+         if let Some(last) = self.last_frame_us {
+             let dt = frame.capture_ts_us.saturating_sub(last).max(1) as f64 / 1e6;
+@@ -237,6 +242,7 @@ impl VideoSender {
+                 }
+                 self.tokens -= d.len() as f64;
+                 self.retransmitted += 1;
++                self.payload_sent += self.cache[idx].pieces.get(i).map_or(0, |p| p.payload.len() as u64);
+                 out.push(d);
+             }
+         }
+diff --git a/ios/PhantomF0/PairingModels.swift b/ios/PhantomF0/PairingModels.swift
+index b4763b1..41ff498 100644
+--- a/ios/PhantomF0/PairingModels.swift
++++ b/ios/PhantomF0/PairingModels.swift
+@@ -199,10 +199,13 @@ enum EndpointCandidateSelector {
+             appendDirect(remote, label: "Remoto", isLan: false, timeoutMs: 5_000)
+         }
+ 
+-        // Se in 5G non esistono candidati P2P/remoti, mantieni comunque la LAN come ripiego
+-        if out.isEmpty {
+-            appendDirect(discoveredLan, label: "LAN (trovato)", isLan: true, timeoutMs: 5_000)
+-            appendDirect(device.lanAddress, label: "LAN", isLan: true, timeoutMs: 5_000)
++        // In 5G le LAN vanno in fondo: la sessione non le prova finché l'iPhone è solo su rete cellulare, ma le usa per
++        // tornare in LAN rientrando a casa. Prima non c'erano proprio, e una sessione partita in 5G restava in P2P anche
++        // a casa («non c'è un indirizzo LAN salvato» nel diario della 1.6.1, anche con l'indirizzo salvato). Se non
++        // esistono candidati P2P/remoti, la LAN resta comunque l'unico ripiego.
++        if cellularOnly || out.isEmpty {
++            appendDirect(discoveredLan, label: "LAN (trovato)", isLan: true, timeoutMs: out.isEmpty ? 5_000 : 2_000)
++            appendDirect(device.lanAddress, label: "LAN", isLan: true, timeoutMs: out.isEmpty ? 5_000 : 2_000)
+         }
+         return out
+     }
+diff --git a/ios/PhantomF0/RemoteSession.swift b/ios/PhantomF0/RemoteSession.swift
+index 0b064be..ff24e1c 100644
+--- a/ios/PhantomF0/RemoteSession.swift
++++ b/ios/PhantomF0/RemoteSession.swift
+@@ -597,12 +597,24 @@ final class RemoteSession: ObservableObject {
+                     publishError("Nessun indirizzo configurato per il dispositivo")
+                     return
+                 }
+-                let cellularOnly = withLock { pathObserver?.cellularOnlySnapshot ?? false }
++                let (cellularOnly, lanFirst) = withLock { (pathObserver?.cellularOnlySnapshot ?? false, returningToLan) }
+                 let nonLan = endpoints.filter {
+                     if case let .directQuic(_, isLan) = $0.target { return !isLan }
+                     return true
+                 }
+-                candidates = (cellularOnly && !nonLan.isEmpty) ? nonLan : endpoints
++                if cellularOnly && !nonLan.isEmpty {
++                    candidates = nonLan
++                } else if lanFirst {
++                    // ritorno in LAN: la LAN appena risultata raggiungibile va provata per prima (in una sessione partita in
++                    // 5G è in fondo alla lista, dopo il P2P, e ci si sarebbe ricollegati di nuovo in P2P)
++                    let lan = endpoints.filter {
++                        if case let .directQuic(_, isLan) = $0.target { return isLan }
++                        return false
++                    }
++                    candidates = lan + nonLan
++                } else {
++                    candidates = endpoints
++                }
+                 bindAddr = "0.0.0.0:0"
+                 certDer = certificateDer
+                 authToken = token
+diff --git a/ios/Tests/PairingModelsTests.swift b/ios/Tests/PairingModelsTests.swift
+index 0c11c17..d2b6f21 100644
+--- a/ios/Tests/PairingModelsTests.swift
++++ b/ios/Tests/PairingModelsTests.swift
+@@ -60,10 +60,12 @@ check(onWifi[1].target == .directQuic(address: "192.168.1.42:47800", isLan: true
+ check(onWifi[2].target == .p2pIroh(endpointId: sampleP2p), "priorità 3: P2P integrato iroh")
+ check(onWifi[3].target == .directQuic(address: "casa.duckdns.org:47800", isLan: false), "priorità 4: Remoto manuale")
+ 
+-// 5. In 5G/4G (cellularOnly): salta la LAN e va subito su P2P integrato
++// 5. In 5G/4G (cellularOnly): prima P2P integrato e remoto; le LAN in fondo, solo per il ritorno a casa
+ let on5g = EndpointCandidateSelector.candidates(for: dev, discoveredLan: "192.168.1.99:47800", cellularOnly: true)
+-check(on5g.count == 2, "in 5G salta le LAN e prova solo P2P + remoto")
++check(on5g.count == 4, "in 5G: P2P + remoto, poi le LAN per il ritorno a casa")
+ check(on5g[0].target == .p2pIroh(endpointId: sampleP2p), "in 5G primo tentativo immediato su P2P integrato")
++check(on5g[1].target == .directQuic(address: "casa.duckdns.org:47800", isLan: false), "in 5G poi il remoto")
++check(on5g[3].target == .directQuic(address: "192.168.1.42:47800", isLan: true), "in 5G la LAN salvata resta in fondo")
+ 
+ // 6. Deduplicazione quando Bonjour coincide con LAN salvata
+ let deduped = EndpointCandidateSelector.candidates(for: dev, discoveredLan: "192.168.1.42:47800", cellularOnly: false)
+diff --git a/ios/project.yml b/ios/project.yml
+index e889549..b358221 100644
+--- a/ios/project.yml
++++ b/ios/project.yml
+@@ -9,7 +9,7 @@ options:
+ settings:
+   base:
+     SWIFT_VERSION: "5.0"
+-    MARKETING_VERSION: "1.6.1"
++    MARKETING_VERSION: "1.6.2"
+     CURRENT_PROJECT_VERSION: "1"
+     ENABLE_USER_SCRIPT_SANDBOXING: YES
+ targets:

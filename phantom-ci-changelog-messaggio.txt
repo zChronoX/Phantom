@@ -1,0 +1,5 @@
+fix(ci): note del CHANGELOG lette senza pipe, la build iOS non fallisce più con «Broken pipe»
+
+changelog-section.sh passava il CHANGELOG da tr ad awk, che usciva appena finita la sezione: sul Mac della CI iOS
+tr riceveva «Broken pipe» quando il file superava il buffer della pipe e, con pipefail, il controllo della versione
+falliva (tag v1.6.2). Ora awk legge il file da solo e fino in fondo, togliendo i \r; note estratte identiche.

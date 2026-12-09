@@ -1,0 +1,23 @@
+diff --git a/tools/release/changelog-section.sh b/tools/release/changelog-section.sh
+index 4cfbc4e..374e987 100644
+--- a/tools/release/changelog-section.sh
++++ b/tools/release/changelog-section.sh
+@@ -3,11 +3,14 @@
+ set -euo pipefail
+ version="${1#v}"
+ file="${2:-CHANGELOG.md}"
+-notes="$(tr -d '\r' < "$file" | awk -v v="$version" '
++# awk legge il file da solo e fino in fondo: con `tr ... | awk` e un'uscita anticipata, sul Mac della CI iOS `tr`
++# riceveva «Broken pipe» appena il CHANGELOG superava il buffer della pipe e, con pipefail, lo script falliva (v1.6.2).
++notes="$(awk -v v="$version" '
++  { sub(/\r$/, "") }
+   $0 ~ "^## \\[" v "\\]" { on = 1; next }
+-  on && /^## \[/ { exit }
+-  on { print }
+-')"
++  on && /^## \[/ { on = 0; done = 1 }
++  on && !done { print }
++' "$file")"
+ if [ -z "$(printf '%s' "$notes" | tr -d '[:space:]')" ]; then
+   echo "Nessuna sezione [$version] in $file" >&2
+   exit 1

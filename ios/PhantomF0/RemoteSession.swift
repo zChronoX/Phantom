@@ -63,6 +63,13 @@ final class RemoteSession: ObservableObject {
     @Published private(set) var toastText: String?
     /// L'host esegue i tasti di sistema come comandi (Android 1.3+): funzionano anche in Shizuku e Accessibilità.
     @Published private(set) var systemKeysSupported = false
+    /// L'host sa fare la prova di rete (dalla 1.6.3).
+    @Published private(set) var netProbeSupported = false
+    /// Testo del pulsante della prova di rete mentre è in corso («Prova di rete 37/90 s»), `nil` se ferma.
+    @Published private(set) var netProbeStatus: String?
+    /// Prova di rete chiesta e non ancora conclusa (solo da `ioQueue`).
+    private var netProbeWatching = false
+    private var netProbeLastSecond: UInt32 = .max
 
     var onSample: ((CMSampleBuffer, Bool) -> Void)?
 
@@ -323,6 +330,10 @@ final class RemoteSession: ObservableObject {
                 text += "\n== Ultima chiusura inattesa dell'app ==\n" + crash + "\n"
             }
             text += "\n== Log dell'host (Android) ==\n" + hostLogSection + "\n"
+            // prova di rete (dalla 1.6.3): riassunto e traccia, che il banco di prova legge da questo file
+            if let report = c?.netProbeReport() {
+                text += "\n== Prova di rete ==\n" + report
+            }
 
             let fileFormatter = DateFormatter()
             fileFormatter.dateFormat = "yyyyMMdd-HHmmss"
@@ -465,6 +476,48 @@ final class RemoteSession: ObservableObject {
             try? q.sendDatagram(datagram: datagram)
             showToast("Appunti inviati ad Android")
         }
+    }
+
+    /// Prova di rete (dalla 1.6.3): per 90 s l'host ferma il video e spedisce pacchetti al massimo ritmo; l'iPhone
+    /// registra come arrivano. Il risultato (riassunto e traccia) finisce nella diagnosi: serve a riprodurre il
+    /// collegamento vero (5G, auto) sul banco di prova.
+    func startNetProbe() {
+        ioQueue.async { [weak self] in
+            guard let self = self else { return }
+            let (c, q, label): (PhantomClient?, QuicConnection?, String) =
+                self.withLock { (self.client, self.connection, self.activeEndpointLabel) }
+            guard let c = c, let q = q, !self.netProbeWatching else { return }
+            guard let datagram = c.requestNetProbe(nowUs: Self.nowUs()) else {
+                self.showToast("Aggiorna Phantom su Android per la prova di rete")
+                return
+            }
+            try? q.sendDatagram(datagram: datagram)
+            self.netProbeWatching = true
+            self.netProbeLastSecond = .max
+            self.logEvent("Prova di rete avviata: 90 s, video in pausa · \(label)")
+            self.showToast("Prova di rete: 90 s, video in pausa. Alla fine manda la diagnosi")
+        }
+    }
+
+    /// Avanzamento della prova di rete e fine (diario e avviso). Solo da `ioQueue`.
+    private func watchNetProbe(client: PhantomClient, now: UInt64) {
+        guard netProbeWatching, let p = client.netProbeProgress(nowUs: now) else { return }
+        if p.running {
+            let second = min(p.elapsedS, p.durationS)
+            if second != netProbeLastSecond {
+                netProbeLastSecond = second
+                let text = "Prova di rete \(second)/\(p.durationS) s · \(p.received) pacchetti"
+                DispatchQueue.main.async { self.netProbeStatus = text }
+            }
+            return
+        }
+        netProbeWatching = false
+        let summary = client.netProbeReport().map { report in
+            report.split(separator: "\n").prefix(2).joined(separator: " · ")
+        } ?? "nessun pacchetto arrivato"
+        logEvent("Prova di rete finita: \(summary)")
+        DispatchQueue.main.async { self.netProbeStatus = nil }
+        showToast("Prova di rete finita: ora manda la diagnosi")
     }
 
     /// Tasti rapidi dell'HUD: comandi di sistema se l'host li conosce, altrimenti la vecchia sequenza HID.
@@ -708,6 +761,8 @@ final class RemoteSession: ObservableObject {
                 settings.fragSize = videoPayloadForDatagram(maxDatagramSize: maxDgram)
             }
             let phantomClient = PhantomClient.newWithAuth(settings: settings, authToken: authToken ?? Data())
+            // uscita audio e svuotamenti automatici nel diario (CarPlay, cuffie: dalla 1.6.3)
+            audioPlayer.onEvent = { [weak self] text in self?.logEvent(text) }
             audioPlayer.start()
 
             let installed = withLock { () -> Bool in
@@ -846,6 +901,7 @@ final class RemoteSession: ObservableObject {
         drainAudioAndClipboard(client: client, gen: gen)
         refreshSessionAndMetrics(client: client, nowUs: now, gen: gen)
         maybeProbeLan(now: now, gen: gen)
+        watchNetProbe(client: client, now: now)
 
         // In background la pausa del video si rinnova ogni secondo (sull'host scade dopo 3 s). Vale anche per una
         // sessione nuova nata mentre l'app era in background (riconnessione).
@@ -1007,10 +1063,14 @@ final class RemoteSession: ObservableObject {
         }
 
         let systemKeys = negotiated.map { capsContains(caps: $0.caps, capability: .systemKeys) } ?? false
+        let netProbe = negotiated.map { capsContains(caps: $0.caps, capability: .netProbe) } ?? false
         guard isGenerationActive(gen) else { return }
         DispatchQueue.main.async {
             if self.systemKeysSupported != systemKeys {
                 self.systemKeysSupported = systemKeys
+            }
+            if self.netProbeSupported != netProbe {
+                self.netProbeSupported = netProbe
             }
             self.metrics = snap
             if snap.connected {

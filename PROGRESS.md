@@ -1,11 +1,15 @@
 # Stato del lavoro
 
-Ultimo aggiornamento: 2026-12-07. Branch `main`, base `4c74944` (v1.6.1) più la v1.6.2 (diff consegnato).
+Ultimo aggiornamento: 2026-12-08. Branch `main`, base `574d19f` (v1.6.2) più la v1.6.3 (diff consegnato).
 Roadmap fino alla 2.0.0: documento di progetto «claude/PHANTOM-HANDOFF-ROADMAP.md».
 Regole di lavoro in `AGENTS.md`; ripresa in `HANDOFF.md`.
 
 ## Ultime release
 
+- **v1.6.3** (2026-12-08): prova di rete dall'HUD (90 s a 24 Mbit/s, traccia nella diagnosi che il banco riproduce),
+  audio con CarPlay che non sparisce più (niente ritocchi di velocità, ripartenza dopo gli svuotamenti automatici,
+  ritardo dell'uscita nel buffer), in P2P svuotamenti e coda persistente non tagliano il bitrate se il collegamento
+  consegna quanto spedito. Prepara la 1.7.0 (encoder alimentato via GPU, LTR, un solo controllo del bitrate).
 - **v1.6.2** (2026-12-07): sul 5G il bitrate non resta più al minimo (il controllo scambiava il jitter della radio e lo
   schermo fermo per congestione: ora confronta quanto l'host spedisce con quanto arriva), niente tempeste di
   svuotamenti con i keyframe grandi, una sessione partita in 5G torna in LAN rientrando a casa, riga di log con i tagli

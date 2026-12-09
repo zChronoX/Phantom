@@ -114,6 +114,10 @@ const SILENCE_MIN_BYTES: u64 = 2_000;
 /// Quota massima della soglia della coda di invio che un keyframe può occupare (vedi
 /// [`RateController::on_oversized_keyframe`]).
 pub const KEY_QUEUE_SHARE: f64 = 0.6;
+/// In P2P diretto la coda alta che dura abbassa il bitrate solo se il consegnato resta sotto questa frazione dello
+/// spedito (dalla 1.6.3): nei test della 1.6.2 la regola scattava anche con il 100–113% consegnato, perché sul 5G vero
+/// gli episodi di ritardo della radio durano più di 600 ms.
+pub const PERSISTENT_RATIO: f64 = 0.97;
 /// Statistiche di fila (da 200 ms) con la coda alta oltre le quali è congestione anche con la consegna quasi al passo:
 /// superando di poco la capacità si consegna il 90–95% di quanto si spedisce, ma la coda cresce e resta. I ritardi
 /// della radio durano meno.
@@ -183,6 +187,9 @@ pub struct CutCounters {
     /// Statistiche con la coda alta che **non** hanno abbassato il bitrate, perché la consegna era al passo, il
     /// collegamento era bloccato o l'host quasi fermo (schermo immobile): i falsi allarmi del jitter (dalla 1.6.2).
     pub spared: u32,
+    /// Svuotamenti della coda dell'host che **non** hanno abbassato il bitrate perché il collegamento consegnava
+    /// quanto spedito (P2P diretto, dalla 1.6.3): sono blocchi della radio, non banda che manca.
+    pub drain_spared: u32,
 }
 
 /// Confronto fra quanto l'host ha spedito e quanto il client ha ricevuto in una finestra recente.
@@ -232,7 +239,8 @@ pub fn judge_paced(
         // coda alta: congestione solo se il collegamento non consegna quanto spediamo, o se la coda resta alta senza
         // blocchi mentre spediamo davvero
         let strict = !jitter_tolerant && !idle && !p.silence;
-        if behind || strict || (persistent && !idle && !p.silence) {
+        let persistent_counts = persistent && !idle && !p.silence && (!jitter_tolerant || p.ratio() < PERSISTENT_RATIO);
+        if behind || strict || persistent_counts {
             return Verdict::Congested;
         }
         return if q >= QUEUE_LOW_US && loss >= LOSS_ALONE { Verdict::HeavyLoss } else { Verdict::Hold };
@@ -385,6 +393,24 @@ impl RateController {
         self.bitrate_bps = next;
         self.last_decrease_us = Some(now_us);
         true
+    }
+
+    /// Uno svuotamento della coda dell'host merita un taglio del bitrate? In P2P diretto (5G) no, se nell'ultima
+    /// finestra il collegamento ha consegnato almeno [`BEHIND_RATIO`] di quanto spedito: lo svuotamento viene da un
+    /// blocco della radio, non da un bitrate troppo alto, e tagliare non lo evita (nei test della 1.6.2, 86 tagli per
+    /// svuotamento con il bitrate già al minimo e la consegna all'85–125%). Senza confronto, o in LAN e relay, sì.
+    /// Se no, il caso si conta in [`CutCounters::drain_spared`].
+    pub fn drain_justified(&mut self) -> bool {
+        if !self.jitter_tolerant {
+            return true;
+        }
+        let Some(p) = self.last_pace else { return true };
+        let load = p.sent_bps as f64 / self.bitrate_bps.max(1) as f64;
+        let justified = load >= IDLE_LOAD && !p.silence && p.ratio() < BEHIND_RATIO;
+        if !justified {
+            self.cuts.drain_spared += 1;
+        }
+        justified
     }
 
     /// Riduzioni del bitrate per motivo e falsi allarmi ignorati (per il log).
@@ -1088,7 +1114,10 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(cut_after, Some(PERSISTENT_QUEUE_WINDOWS as usize));
+        // la coda deve restare alta per `PERSISTENT_QUEUE_WINDOWS` statistiche e il consegnato della finestra scendere
+        // sotto `PERSISTENT_RATIO` (dentro ci sono ancora le statistiche al 100%): qualche statistica in più
+        let n = cut_after.expect("taglio");
+        assert!((PERSISTENT_QUEUE_WINDOWS as usize..=6).contains(&n), "taglio dopo {n} statistiche");
         assert!(c.bitrate_bps() < 10_000_000);
     }
 
@@ -1100,7 +1129,11 @@ mod tests {
         let p = Pace { sent_bps: 5_000_000, rx_bps: 5_000_000, silence: false };
         assert_eq!(judge_paced(0.0, Some(70_000), Some(p), 5_000_000, false, true), Verdict::Hold);
         assert_eq!(judge_paced(0.0, Some(20_000), Some(p), 5_000_000, false, true), Verdict::Fine);
-        assert_eq!(judge_paced(0.0, Some(70_000), Some(p), 5_000_000, true, true), Verdict::Congested);
+        // in P2P diretto la coda che dura conta solo se il consegnato resta sotto `PERSISTENT_RATIO` (dalla 1.6.3)
+        assert_eq!(judge_paced(0.0, Some(70_000), Some(p), 5_000_000, true, true), Verdict::Hold);
+        let short = Pace { rx_bps: 4_700_000, ..p };
+        assert_eq!(judge_paced(0.0, Some(70_000), Some(short), 5_000_000, true, true), Verdict::Congested);
+        assert_eq!(judge_paced(0.0, Some(70_000), Some(p), 5_000_000, true, false), Verdict::Congested);
         // LAN e relay: la coda alta resta congestione (salvo schermo fermo e blocchi), niente salita con il jitter
         assert_eq!(judge_paced(0.0, Some(70_000), Some(p), 5_000_000, false, false), Verdict::Congested);
         assert_eq!(judge_paced(0.0, Some(20_000), Some(p), 5_000_000, false, false), Verdict::Hold);
@@ -1108,6 +1141,31 @@ mod tests {
         assert_eq!(judge_paced(0.0, Some(70_000), Some(still), 5_000_000, false, false), Verdict::Hold);
         let stall = Pace { silence: true, ..p };
         assert_eq!(judge_paced(0.0, Some(70_000), Some(stall), 5_000_000, false, false), Verdict::Hold);
+    }
+
+    #[test]
+    fn in_p2p_a_drain_with_delivery_at_pace_is_not_a_reason_to_cut() {
+        let mut c = paced(4_000_000);
+        let mut f = PacedFeeder::new();
+        for _ in 0..10 {
+            f.feed(&mut c, 20_000, 4_000_000, 4_000_000);
+        }
+        assert!(!c.drain_justified(), "consegna al passo: blocco della radio");
+        assert_eq!(c.cut_counters().drain_spared, 1);
+        for _ in 0..10 {
+            f.feed(&mut c, 20_000, 4_000_000, 2_000_000);
+        }
+        assert!(c.drain_justified(), "consegna a metà: banda che manca");
+        c.set_jitter_tolerant(false);
+        assert!(c.drain_justified(), "in LAN e relay come prima");
+    }
+
+    #[test]
+    fn in_p2p_a_lasting_queue_with_full_delivery_is_jitter() {
+        let full = Pace { sent_bps: 5_000_000, rx_bps: 5_100_000, silence: false };
+        assert_eq!(judge_paced(0.0, Some(70_000), Some(full), 5_000_000, true, true), Verdict::Hold);
+        let short = Pace { sent_bps: 5_000_000, rx_bps: 4_700_000, silence: false };
+        assert_eq!(judge_paced(0.0, Some(70_000), Some(short), 5_000_000, true, true), Verdict::Congested);
     }
 
     #[test]

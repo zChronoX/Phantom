@@ -25,6 +25,20 @@ final class AudioStreamPlayer {
     private var clockRunning = false
     private var currentRate: Double = 1.0
     private var pumpTimer: DispatchSourceTimer?
+    /// Ritardo dell'uscita audio (s): con CarPlay, AirPlay e Bluetooth sono centinaia di ms. Il buffer anti-jitter
+    /// deve consegnare i pacchetti con questo anticipo, altrimenti arrivano «tardi» per l'uscita (dalla 1.6.3).
+    private var outputLatencyS: Double = 0
+    /// Correzione della deriva con piccoli cambi di velocità. Spenta con CarPlay e AirPlay: lì un cambio di velocità
+    /// fa svuotare al renderer tutto l'audio in coda (documentazione Apple su `AVSampleBufferAudioRenderer`), e prima
+    /// della 1.6.3 l'audio in auto si sentiva per 2–3 secondi e poi spariva per mezzo minuto.
+    private var allowRateCorrection = true
+    private var flushObserver: NSObjectProtocol?
+    private var routeObserver: NSObjectProtocol?
+    private var lastFlushEventUs: UInt64 = 0
+    private var automaticFlushes = 0
+
+    /// Avvisi per il diario della sessione (uscita audio, svuotamenti automatici). Si imposta prima di `start()`.
+    var onEvent: ((String) -> Void)?
 
     /// Campioni per pacchetto AAC-LC.
     private static let frameSamples: Int64 = 1024
@@ -42,6 +56,27 @@ final class AudioStreamPlayer {
         // Le piccole correzioni di velocità (±0,5%) per la deriva tra gli orologi non devono cambiare l'intonazione
         renderer.audioTimePitchAlgorithm = .timeDomain
         synchronizer.addRenderer(renderer)
+        // Il renderer butta l'audio in coda da solo quando cambia l'uscita (CarPlay, cuffie) o la velocità: bisogna
+        // ripartire, se no resta in silenzio finché il buffer non se ne accorge.
+        flushObserver = NotificationCenter.default.addObserver(
+            forName: .AVSampleBufferAudioRendererWasFlushedAutomatically,
+            object: renderer,
+            queue: nil
+        ) { [weak self] _ in
+            self?.queue.async { self?.handleAutomaticFlush() }
+        }
+        routeObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.queue.async { self?.refreshRoute(reason: "cambio di uscita") }
+        }
+    }
+
+    deinit {
+        if let o = flushObserver { NotificationCenter.default.removeObserver(o) }
+        if let o = routeObserver { NotificationCenter.default.removeObserver(o) }
     }
 
     func start() {
@@ -60,6 +95,7 @@ final class AudioStreamPlayer {
             } catch {
                 // La riproduzione audio è opzionale: non interrompe mai lo streaming video
             }
+            self.refreshRoute(reason: "avvio")
             // Il buffer va interrogato anche quando non arrivano pacchetti, per saltare in tempo quelli persi.
             let timer = DispatchSource.makeTimerSource(queue: self.queue)
             timer.schedule(deadline: .now() + .milliseconds(10), repeating: .milliseconds(10), leeway: .milliseconds(2))
@@ -98,6 +134,54 @@ final class AudioStreamPlayer {
 
     private static func nowUs() -> UInt64 {
         DispatchTime.now().uptimeNanoseconds / 1_000
+    }
+
+    /// Legge uscita audio e ritardo; se cambiano, si risincronizza con il nuovo anticipo. Solo dalla coda audio.
+    private func refreshRoute(reason: String) {
+        let session = AVAudioSession.sharedInstance()
+        let outputs = session.currentRoute.outputs
+        let names = outputs.map { "\($0.portName) (\(Self.portLabel($0.portType)))" }.joined(separator: ", ")
+        let enhanced = outputs.contains { $0.portType == .carAudio || $0.portType == .airPlay }
+        let latency = max(0, session.outputLatency)
+        let changed = abs(latency - outputLatencyS) > 0.01 || enhanced == allowRateCorrection
+        outputLatencyS = latency
+        allowRateCorrection = !enhanced
+        if changed && clockRunning {
+            renderer.flush()
+            synchronizer.rate = 0
+            clockRunning = false
+            currentRate = 1.0
+        }
+        guard active else { return }
+        let note = enhanced ? " · correzione della velocità spenta" : ""
+        onEvent?("Uscita audio: \(names.isEmpty ? "nessuna" : names) · ritardo \(Int(latency * 1000)) ms\(note) (\(reason))")
+    }
+
+    private static func portLabel(_ port: AVAudioSession.Port) -> String {
+        switch port {
+        case .carAudio: return "CarPlay"
+        case .airPlay: return "AirPlay"
+        case .bluetoothA2DP: return "Bluetooth"
+        case .bluetoothHFP: return "Bluetooth vivavoce"
+        case .bluetoothLE: return "Bluetooth LE"
+        case .builtInSpeaker: return "altoparlante"
+        case .builtInReceiver: return "capsula"
+        case .headphones: return "cuffie"
+        default: return port.rawValue
+        }
+    }
+
+    /// Il renderer ha buttato l'audio in coda da solo: si riparte dalla posizione attuale del buffer. Solo dalla coda.
+    private func handleAutomaticFlush() {
+        guard active, clockRunning else { return }
+        clockRunning = false
+        currentRate = 1.0
+        automaticFlushes += 1
+        let now = Self.nowUs()
+        if now &- lastFlushEventUs >= 10_000_000 {
+            lastFlushEventUs = now
+            onEvent?("Audio svuotato dal sistema (uscita o velocità cambiate): riparto · \(automaticFlushes) in tutto")
+        }
     }
 
     /// Ferma l'orologio, svuota il riproduttore e dimentica la linea del tempo (nuova sessione o formato nuovo).
@@ -154,21 +238,24 @@ final class AudioStreamPlayer {
             clockRunning = false
         }
 
+        // il buffer ragiona sulla posizione che si sente: quella dell'orologio più il ritardo dell'uscita
+        let latencySamples = Int64(outputLatencyS * Double(sr))
         var playhead: Int64?
         if clockRunning {
             let now = synchronizer.currentTime()
             if now.isNumeric {
-                playhead = CMTimeConvertScale(now, timescale: sr, method: .roundTowardNegativeInfinity).value
+                playhead = CMTimeConvertScale(now, timescale: sr, method: .roundTowardNegativeInfinity).value + latencySamples
             }
         }
 
         let result = buffer.poll(nowUs: Self.nowUs(), playheadSamples: playhead)
         if let start = result.resyncPlayheadSamples {
             renderer.flush()
-            synchronizer.setRate(1.0, time: CMTime(value: start, timescale: sr))
+            // l'orologio parte indietro del ritardo dell'uscita: i pacchetti arrivano al renderer con quell'anticipo
+            synchronizer.setRate(1.0, time: CMTime(value: start - latencySamples, timescale: sr))
             clockRunning = true
             currentRate = 1.0
-        } else if clockRunning && abs(result.playbackRate - currentRate) > 0.0001 {
+        } else if clockRunning && allowRateCorrection && abs(result.playbackRate - currentRate) > 0.0001 {
             // Deriva tra gli orologi di Android e iPhone: si accelera o rallenta impercettibilmente invece di saltare
             synchronizer.rate = Float(result.playbackRate)
             currentRate = result.playbackRate

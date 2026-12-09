@@ -13,8 +13,9 @@ use std::collections::{BinaryHeap, HashMap};
 
 use phantom_core::pacing::LinkKind;
 use phantom_core::phantom_netsim::transport::{ModelSender, SenderConfig};
-use phantom_core::phantom_netsim::{Dir, LinkConfig, NetSim, Rng};
+use phantom_core::phantom_netsim::{DeliveryOpportunities, Dir, LinkConfig, NetSim, Rng};
 use phantom_core::phantom_proto::AudioCodec;
+use phantom_core::probe::DeliveryTrace;
 use phantom_core::{Client, Host, SessionConfig};
 
 /// Uno scenario: collegamento, eventi, tipo di collegamento per l'host e parametri della sessione.
@@ -670,9 +671,103 @@ fn cellular_dec(seconds: u64) -> Scenario {
     }
 }
 
+/// Collegamento misurato da una prova di rete (dalla 1.6.3): l'andata segue la traccia intervallo per intervallo
+/// (blocchi compresi), il ritorno ha metà del RTT minimo misurato e il jitter tipico dell'uplink del 5G. Il contenuto è
+/// quello di un telefono (schermo a tratti fermo).
+fn from_trace(trace: &DeliveryTrace, seconds: u64) -> Scenario {
+    let half_rtt = u64::from(trace.min_rtt_ms().unwrap_or(50)) * 1000 / 2;
+    let link = LinkConfig {
+        base_delay_us: half_rtt,
+        queue_bytes: 768 * 1024,
+        opportunities: Some(std::sync::Arc::new(DeliveryOpportunities {
+            bucket_us: trace.bucket_us,
+            packet_bytes: trace.packet_bytes,
+            packets: trace.buckets.iter().map(|b| b.arrived).collect(),
+        })),
+        ..LinkConfig::ideal()
+    };
+    let back = LinkConfig { base_delay_us: half_rtt, jitter_us: 20_000, ..LinkConfig::ideal() };
+    Scenario {
+        name: "traccia registrata",
+        link,
+        back,
+        events: Vec::new(),
+        back_events: Vec::new(),
+        kind: LinkKind::P2pDirect,
+        fps: 30,
+        seconds,
+        start_bps: 6_000_000,
+        min_bps: 1_000_000,
+        max_bps: 20_000_000,
+        pauses: Vec::new(),
+        use_floor: true,
+        p2p_floor: true,
+        phone_content: true,
+    }
+}
+
+/// Scenario dalla prova di rete contenuta nel file indicato da `PHANTOM_TRACE` (una diagnosi dell'iPhone).
+fn trace_from_env(seconds: u64) -> Option<Scenario> {
+    let path = std::env::var("PHANTOM_TRACE").ok()?;
+    let text = std::fs::read_to_string(&path).ok()?;
+    let trace = DeliveryTrace::parse(&text)?;
+    eprintln!(
+        "traccia {path}: {:.0} s, consegna media {:.1} Mbit/s, RTT minimo {:?} ms",
+        trace.duration_us() as f64 / 1e6,
+        trace.mean_bps() / 1e6,
+        trace.min_rtt_ms()
+    );
+    Some(from_trace(&trace, seconds))
+}
+
+/// Tutta la catena della prova di rete: registratore del client → testo della diagnosi → lettura → simulatore. Una
+/// traccia sintetica da 12 Mbit/s con un blocco di 1 s ogni 8 s: il video passa, i blocchi si vedono.
+#[test]
+fn recorded_trace_replays_in_the_bench() {
+    let mut rec = phantom_core::probe::ProbeRecorder::default();
+    rec.requested(0);
+    let mut seq = 0u32;
+    let mut t_us = 0u64;
+    // 12 Mbit/s con pacchetti da 1200 B: uno ogni 800 µs; nei blocchi l'arretrato arriva alla fine
+    while t_us < 30_000_000 {
+        let in_stall = t_us % 8_000_000 >= 7_000_000;
+        let arrive = if in_stall { t_us - t_us % 8_000_000 + 8_000_000 } else { t_us } + 40_000;
+        let packet = phantom_core::probe::ProbePacket {
+            probe_id: 1,
+            seq,
+            t_host_us: t_us,
+            rate_kbps: 24_000,
+            duration_ms: 90_000,
+            bytes: 1200,
+        };
+        rec.record(arrive, packet);
+        if seq.is_multiple_of(125) {
+            rec.record_rtt(arrive, 80_000);
+        }
+        seq += 1;
+        t_us += 800;
+    }
+    let text = rec.report().expect("resoconto");
+    let trace = DeliveryTrace::parse(&text).expect("traccia");
+    assert!((trace.mean_bps() / 1e6 - 12.0).abs() < 1.0, "consegna {:.1}", trace.mean_bps() / 1e6);
+    let o = average(&from_trace(&trace, 40), 1..3);
+    report("traccia sintetica (12 Mbit/s, blocco di 1 s ogni 8 s)", &o);
+    assert!(
+        o.frames_delivered as f64 > o.frames_encoded as f64 * 0.6,
+        "consegnati {}/{}",
+        o.frames_delivered,
+        o.frames_encoded
+    );
+    assert!(o.avg_target_bps > 3_000_000.0, "bitrate {:.1}", o.avg_target_bps / 1e6);
+}
+
 #[test]
 #[ignore]
 fn transport_report() {
+    // con `PHANTOM_TRACE=<diagnosi con la prova di rete>` anche il collegamento misurato
+    if let Some(sc) = trace_from_env(120) {
+        report(sc.name, &average(&sc, 1..4));
+    }
     for sc in [
         cellular_dec(120),
         cellular(90),
@@ -706,6 +801,7 @@ fn transport_timeline() {
         Ok("5g-perdite") => cellular_lossy(40),
         Ok("casa-p2p") => home_p2p(40),
         Ok("5g-reale") => cellular_dec(60),
+        Ok("traccia") => trace_from_env(120).expect("PHANTOM_TRACE: file di diagnosi con la prova di rete"),
         _ => cellular_with_pauses(60),
     };
     report(sc.name, &run(&sc, 1));
@@ -769,7 +865,12 @@ fn lossy_p2p_is_not_strangled_by_the_transport() {
         report(&format!("{} senza minimo", sc.name), &without);
         // senza il minimo il banco riproduceva i log del 02/12 (1,1 e 1,4 Mbit/s); dalla 1.6.2 il controllo del bitrate
         // regge un po' meglio anche senza, ma il minimo resta decisivo
-        assert!(without.avg_target_bps < 4_000_000.0, "senza minimo: {:.1}", without.avg_target_bps / 1e6);
+        assert!(
+            without.avg_target_bps < with.avg_target_bps * 0.6,
+            "senza minimo {:.1}, con {:.1}",
+            without.avg_target_bps / 1e6,
+            with.avg_target_bps / 1e6
+        );
         assert!(with.avg_target_bps >= 8_000_000.0, "bitrate {:.1}", with.avg_target_bps / 1e6);
         assert!(with.frames_delivered > without.frames_delivered);
         // senza minimo a volte non arriva quasi nulla e la latenza non è nemmeno calcolabile (NaN)

@@ -146,6 +146,8 @@ object RootHostMain {
                     RemoteControlCommand.SCREENSHOT -> injector.injectKeyCode(KeyEvent.KEYCODE_SYSRQ)
                     // gestito dalla sessione stessa (log per la diagnosi): qui non arriva
                     RemoteControlCommand.SEND_LOG -> Unit
+                    // la prova di rete la gestisce la sessione stessa: qui non arriva
+                    RemoteControlCommand.NET_PROBE -> Unit
                     // la pausa del video la gestiscono il core e la sessione: qui non arriva
                     RemoteControlCommand.PAUSE_VIDEO, RemoteControlCommand.RESUME_VIDEO -> Unit
                 }

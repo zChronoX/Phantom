@@ -657,6 +657,14 @@ struct RemoteSessionView: View {
                 }
             }
 
+            // prova di rete (dalla 1.6.3): su una riga a sé, così la griglia resta piena
+            if session.netProbeSupported {
+                controlButton(session.netProbeStatus ?? "Prova di rete (90 s, video in pausa)", systemImage: "waveform.path.ecg") {
+                    guard session.netProbeStatus == nil else { return }
+                    session.startNetProbe()
+                }
+            }
+
             if case .localQuicLoopback = mode {
                 Text("Loopback · tocchi \(session.metrics.hostTouchReceived) · tasti \(session.metrics.hostKeyReceived)")
                     .font(.caption2.monospacedDigit())

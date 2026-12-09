@@ -15,6 +15,7 @@
 
 use std::fmt;
 use std::net::{SocketAddr, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -216,6 +217,9 @@ pub enum RemoteControlCommand {
     PauseVideo,
     /// Il client è tornato in primo piano: il video riparte.
     ResumeVideo,
+    /// Prova di rete (dalla 1.6.3): l'host ferma il video e spedisce i pacchetti della prova
+    /// ([`PhantomHost::start_net_probe`]). Il client la chiede con [`PhantomClient::request_net_probe`].
+    NetProbe,
 }
 
 impl From<RemoteControlCommand> for ProtoControlCommand {
@@ -236,6 +240,7 @@ impl From<RemoteControlCommand> for ProtoControlCommand {
             RemoteControlCommand::SendLog => ProtoControlCommand::SendLog,
             RemoteControlCommand::PauseVideo => ProtoControlCommand::PauseVideo,
             RemoteControlCommand::ResumeVideo => ProtoControlCommand::ResumeVideo,
+            RemoteControlCommand::NetProbe => ProtoControlCommand::NetProbe,
         }
     }
 }
@@ -258,6 +263,7 @@ impl From<ProtoControlCommand> for RemoteControlCommand {
             ProtoControlCommand::SendLog => RemoteControlCommand::SendLog,
             ProtoControlCommand::PauseVideo => RemoteControlCommand::PauseVideo,
             ProtoControlCommand::ResumeVideo => RemoteControlCommand::ResumeVideo,
+            ProtoControlCommand::NetProbe => RemoteControlCommand::NetProbe,
         }
     }
 }
@@ -315,6 +321,8 @@ pub enum Capability {
     HostLog,
     /// Pausa del video mentre il client è in background.
     VideoPause,
+    /// Prova di rete (dalla 1.6.3).
+    NetProbe,
 }
 
 impl Capability {
@@ -333,6 +341,7 @@ impl Capability {
             Capability::SystemKeys => caps::SYSTEM_KEYS,
             Capability::HostLog => caps::HOST_LOG,
             Capability::VideoPause => caps::VIDEO_PAUSE,
+            Capability::NetProbe => caps::NET_PROBE,
         }
     }
 }
@@ -510,10 +519,25 @@ pub struct RateCuts {
     pub drain: u32,
     /// Allarmi della coda ignorati (consegna al passo, blocco della radio o schermo fermo).
     pub spared: u32,
+    /// Svuotamenti in P2P diretto che non hanno abbassato il bitrate perché la consegna era al passo (dalla 1.6.3).
+    pub drain_spared: u32,
     /// Consegnato / spedito nell'ultima finestra, in percento (`None` se non misurabile).
     pub delivered_pct: Option<u32>,
     /// Velocità di consegna nell'ultima finestra (kbit/s), se misurabile.
     pub delivered_kbps: Option<u32>,
+}
+
+/// A che punto è la prova di rete (lato client).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct NetProbeProgress {
+    /// La prova è in corso.
+    pub running: bool,
+    /// Secondi dalla richiesta.
+    pub elapsed_s: u32,
+    /// Durata prevista (s).
+    pub duration_s: u32,
+    /// Pacchetti arrivati finora.
+    pub received: u32,
 }
 
 /// Contatori dell'host.
@@ -655,7 +679,15 @@ struct HostInner {
 #[derive(uniffi::Object)]
 pub struct PhantomHost {
     inner: Mutex<HostInner>,
+    /// Pacchetti spediti dall'ultima prova di rete.
+    probe_sent: AtomicU64,
+    /// Thread della prova di rete in corso.
+    probe_running: AtomicBool,
 }
+
+/// Coda di invio oltre la quale la prova di rete aspetta: il collegamento resta saturo, ma i pacchetti non si perdono
+/// nella coda dell'host (sembrerebbero perdite della rete).
+const PROBE_MAX_QUEUE: usize = 96 * 1024;
 
 #[uniffi::export]
 impl PhantomHost {
@@ -664,6 +696,8 @@ impl PhantomHost {
     pub fn new(settings: SessionSettings) -> Arc<Self> {
         Arc::new(PhantomHost {
             inner: Mutex::new(HostInner { host: Host::new(settings.into()), next_frame_id: 0, floor_for: None }),
+            probe_sent: AtomicU64::new(0),
+            probe_running: AtomicBool::new(false),
         })
     }
 
@@ -675,6 +709,8 @@ impl PhantomHost {
         cfg.audio_enabled = audio_enabled;
         Arc::new(PhantomHost {
             inner: Mutex::new(HostInner { host: Host::new(cfg), next_frame_id: 0, floor_for: None }),
+            probe_sent: AtomicU64::new(0),
+            probe_running: AtomicBool::new(false),
         })
     }
 
@@ -829,6 +865,7 @@ impl PhantomHost {
             heavy_loss: c.heavy_loss,
             drain: c.drain,
             spared: c.spared,
+            drain_spared: c.drain_spared,
             delivered_pct: pace.map(|p| (p.ratio() * 100.0).round().clamp(0.0, 1000.0) as u32),
             delivered_kbps: pace.map(|p| (p.rx_bps / 1000).min(u64::from(u32::MAX)) as u32),
         }
@@ -926,6 +963,41 @@ impl PhantomHost {
     /// Il più vecchio comando di controllo remoto ricevuto dal client (es. risveglio o schermo spento).
     pub fn take_control(&self) -> Option<RemoteControlCommand> {
         lock(&self.inner).host.take_control().map(RemoteControlCommand::from)
+    }
+
+    /// Fa partire la prova di rete chiesta dal client ([`RemoteControlCommand::NetProbe`]) su `connection`. `now_us` è
+    /// l'orologio dell'host adesso (lo stesso di [`PhantomHost::on_datagram`]). Un thread spedisce pacchetti pieni a
+    /// `NET_PROBE_RATE_BPS` per tutta la prova, con il minimo del trasporto a quel ritmo (BBR non frena: il collegamento
+    /// deve lavorare al limite); il video resta fermo finché dura ([`PhantomHost::video_paused`]). Restituisce
+    /// `false` se c'è già una prova in corso o se l'host non ne ha una da fare.
+    pub fn start_net_probe(self: Arc<Self>, connection: Arc<QuicConnection>, now_us: u64) -> bool {
+        if !lock(&self.inner).host.net_probe_active(now_us) {
+            return false;
+        }
+        if self.probe_running.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        self.probe_sent.store(0, Ordering::Relaxed);
+        let me = Arc::clone(&self);
+        let spawned = std::thread::Builder::new().name("phantom-net-probe".into()).spawn(move || {
+            me.run_net_probe(&connection, now_us);
+            me.probe_running.store(false, Ordering::SeqCst);
+        });
+        if spawned.is_err() {
+            self.probe_running.store(false, Ordering::SeqCst);
+            return false;
+        }
+        true
+    }
+
+    /// `true` mentre la prova di rete è in corso (video fermo).
+    pub fn net_probe_active(&self, now_us: u64) -> bool {
+        lock(&self.inner).host.net_probe_active(now_us)
+    }
+
+    /// Pacchetti spediti dall'ultima prova di rete (per il log).
+    pub fn net_probe_sent(&self) -> u64 {
+        self.probe_sent.load(Ordering::Relaxed)
     }
 
     /// `true` se la sessione è stata chiusa (dal client o da [`PhantomHost::close`]): l'app deve fermare il trasporto.
@@ -1052,6 +1124,28 @@ impl PhantomClient {
     /// `true` se la sessione è stata chiusa (dall'host o da [`PhantomClient::close`]): l'app deve fermare il trasporto.
     pub fn is_closed(&self) -> bool {
         lock(&self.inner).is_closed()
+    }
+
+    /// Chiede all'host una prova di rete (dalla 1.6.3): per `NET_PROBE_DURATION_US` il video si ferma e arrivano i
+    /// pacchetti della prova. Restituisce il datagramma da spedire, `None` se la sessione non è aperta o l'host non
+    /// conosce la funzione.
+    pub fn request_net_probe(&self, now_us: u64) -> Option<Vec<u8>> {
+        lock(&self.inner).request_net_probe(now_us)
+    }
+
+    /// A che punto è la prova di rete, se ne è stata chiesta una.
+    pub fn net_probe_progress(&self, now_us: u64) -> Option<NetProbeProgress> {
+        lock(&self.inner).net_probe_progress(now_us).map(|p| NetProbeProgress {
+            running: p.running,
+            elapsed_s: p.elapsed_s,
+            duration_s: p.duration_s,
+            received: p.received,
+        })
+    }
+
+    /// Riassunto e traccia dell'ultima prova di rete, da mettere nella diagnosi.
+    pub fn net_probe_report(&self) -> Option<String> {
+        lock(&self.inner).net_probe_report()
     }
 
     /// Motivo della chiusura, se c'è stata (0 = normale).
@@ -1700,6 +1794,54 @@ impl QuicConnection {
             },
         };
         SendOutcome { sent, displaced_older: displaced_older && sent, too_large }
+    }
+}
+
+impl PhantomHost {
+    /// Corpo del thread della prova di rete (vedi [`PhantomHost::start_net_probe`]).
+    fn run_net_probe(&self, connection: &QuicConnection, start_us: u64) {
+        use phantom_core::phantom_proto::{
+            HEADER_LEN, MAX_DATAGRAM, MAX_PROBE_PADDING, NET_PROBE_RATE_BPS, PROBE_HEADER_LEN,
+        };
+        let start = std::time::Instant::now();
+        let max = connection.max_datagram_size().map_or(MAX_DATAGRAM, |m| (m as usize).min(MAX_DATAGRAM));
+        let padding = max.saturating_sub(HEADER_LEN + PROBE_HEADER_LEN).min(MAX_PROBE_PADDING);
+        let packet_bits = ((HEADER_LEN + PROBE_HEADER_LEN + padding) * 8) as u64;
+        // `paced`: pacchetti già messi in conto al ritmo della prova; `seq`: pacchetti spediti davvero (numerati senza
+        // buchi, così i buchi che vede il client sono perdite della rete)
+        let (mut paced, mut seq) = (0u64, 0u32);
+        let mut last_floor: Option<std::time::Instant> = None;
+        'probe: loop {
+            let elapsed_us = start.elapsed().as_micros() as u64;
+            let now_us = start_us + elapsed_us;
+            if last_floor.is_none_or(|t| t.elapsed() >= Duration::from_millis(100)) {
+                connection.set_ramp_floor(NET_PROBE_RATE_BPS, Duration::from_secs(2));
+                last_floor = Some(std::time::Instant::now());
+            }
+            let due = NET_PROBE_RATE_BPS * elapsed_us / 1_000_000 / packet_bits;
+            if connection.queued_send_bytes() as usize > PROBE_MAX_QUEUE {
+                // il collegamento non tiene il ritmo (è quello che si misura): non si accumula debito
+                paced = paced.max(due.saturating_sub(32));
+            } else {
+                let mut burst = 0;
+                while paced < due && burst < 64 {
+                    let Some(d) = lock(&self.inner).host.probe_datagram(now_us, seq, padding) else { break 'probe };
+                    let _ = connection.send_counted(&d);
+                    paced += 1;
+                    seq = seq.wrapping_add(1);
+                    burst += 1;
+                }
+            }
+            self.probe_sent.store(u64::from(seq), Ordering::Relaxed);
+            if connection.is_closed()
+                || lock(&self.inner).host.is_closed()
+                || !lock(&self.inner).host.net_probe_active(now_us)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.probe_sent.store(u64::from(seq), Ordering::Relaxed);
     }
 }
 

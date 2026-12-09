@@ -569,8 +569,10 @@ class PhantomHostSession(
             val encRef = AtomicReference<VideoEncoder?>(enc)
             val clientActive = AtomicBoolean(true)
             val negotiatedOnce = AtomicBoolean(false)
-            // iPhone in background (`PauseVideo`): l'encoder è sospeso e il video non parte
+            // iPhone in background (`PauseVideo`) o prova di rete: l'encoder è sospeso e il video non parte
             val videoPaused = AtomicBoolean(false)
+            // la pausa in corso è quella di una prova di rete (per i messaggi del log)
+            var probeLogged = false
 
             // Contatori dei problemi di rete: prima ogni errore di invio finiva in un `catch {}` vuoto.
             val sendErrors = AtomicLong(0)
@@ -616,6 +618,22 @@ class PhantomHostSession(
                 }
                 while (true) {
                     val cmd = phantomHost.takeControl() ?: break
+                    if (cmd == RemoteControlCommand.NET_PROBE) {
+                        // prova di rete (dalla 1.6.3): il core ferma il video, un thread nativo spedisce i pacchetti
+                        val started = try {
+                            phantomHost.startNetProbe(conn, nowUs.toULong())
+                        } catch (_: Throwable) {
+                            false
+                        }
+                        onLog(
+                            if (started) {
+                                "Prova di rete chiesta dall'iPhone: 90 s a 24 Mbit/s, video in pausa"
+                            } else {
+                                "Prova di rete non avviata (già in corso?)"
+                            },
+                        )
+                        continue
+                    }
                     if (cmd == RemoteControlCommand.SEND_LOG) {
                         // la diagnosi la serve la sessione stessa: vale in tutte le modalità
                         try {
@@ -756,9 +774,12 @@ class PhantomHostSession(
                         val nowUs = SystemClock.elapsedRealtimeNanos() / 1_000L
                         // Prima la pausa, poi il keyframe: alla ripresa l'encoder va riattivato prima di chiedergliene uno.
                         val pausedNow = phantomHost.videoPaused(nowUs.toULong())
+                        val probing = phantomHost.netProbeActive(nowUs.toULong())
                         if (pausedNow != videoPaused.get()) {
                             videoPaused.set(pausedNow)
                             activeEnc?.setSuspended(pausedNow)
+                            val probeWasRunning = probeLogged
+                            probeLogged = pausedNow && probing
                             if (!pausedNow) {
                                 // Ritorno dall'iPhone. Nei test del 25/11 a volte restava a 0 fps: il telefono si era
                                 // addormentato durante la pausa (display spento, niente da catturare) oppure l'encoder
@@ -771,10 +792,12 @@ class PhantomHostSession(
                                 reconfigureRequested.set(true)
                             }
                             onLog(
-                                if (pausedNow) {
-                                    "iPhone in background: video in pausa (niente dati finché non torna)"
-                                } else {
-                                    "iPhone in primo piano: video ripreso (schermo risvegliato, encoder nuovo)"
+                                when {
+                                    pausedNow && probing -> "Prova di rete in corso: video in pausa"
+                                    pausedNow -> "iPhone in background: video in pausa (niente dati finché non torna)"
+                                    probeWasRunning ->
+                                        "Prova di rete finita (${phantomHost.netProbeSent()} pacchetti spediti): video ripreso"
+                                    else -> "iPhone in primo piano: video ripreso (schermo risvegliato, encoder nuovo)"
                                 },
                             )
                         }
@@ -976,7 +999,8 @@ class PhantomHostSession(
                                     onLog(
                                         "Bitrate ridotto dalle statistiche (ultimi 5 s): ${statCuts - loggedRateCuts} volte " +
                                             "(in tutto ${cuts.congestion} per coda, ${cuts.heavyLoss} per perdite, ${cuts.drain} per svuotamenti) · " +
-                                            "allarmi della coda ignorati ${spared - loggedSpared}$pace · " +
+                                            "allarmi della coda ignorati ${spared - loggedSpared}, " +
+                                            "svuotamenti senza taglio in tutto ${cuts.drainSpared}$pace · " +
                                             "obiettivo ${"%.1f".format(java.util.Locale.ROOT, phantomHost.targetBitrateBps().toLong() / 1_000_000.0)} Mbps",
                                     )
                                     loggedSpared = spared

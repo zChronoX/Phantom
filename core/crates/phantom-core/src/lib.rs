@@ -8,6 +8,7 @@
 pub mod fec;
 pub mod jitter;
 pub mod pacing;
+pub mod probe;
 pub mod rate;
 
 use std::collections::VecDeque;
@@ -17,7 +18,7 @@ use phantom_clock::{ClockSync, Sample};
 use phantom_proto::{
     audio_flags, caps, close_reason, decode, AudioCodec, AudioPacket, Codec, ControlCommand, Finger, Header,
     HostReport, Message, Role, Stats, MAX_AUDIO_PAYLOAD, MAX_CLIPBOARD_BYTES, MAX_HOST_LOG_CHUNK, MAX_HOST_LOG_PARTS,
-    QUEUE_DELAY_UNKNOWN, VERSION, VIDEO_PAUSE_LEASE_US,
+    NET_PROBE_DURATION_US, QUEUE_DELAY_UNKNOWN, VERSION, VIDEO_PAUSE_LEASE_US,
 };
 use phantom_video::{AssembledFrame, EncodedFrame, Output, ReceiverConfig, VideoReceiver, VideoSender};
 use rate::{RateConfig, RateController};
@@ -292,6 +293,9 @@ pub struct Host {
     log_id: u32,
     /// Il client è in background: niente video fino a questo istante (orologio dell'host), salvo rinnovo.
     video_paused_until_us: Option<u64>,
+    /// Prova di rete in corso: (identificativo, fine sull'orologio dell'host).
+    probe: Option<(u32, u64)>,
+    next_probe_id: u32,
     /// Fine del periodo di avvio (apertura o ripresa del video): fino ad allora gli svuotamenti non tagliano il bitrate.
     ramp_until_us: Option<u64>,
     /// Ultimo svuotamento della coda visto da [`Host::on_queue_drain`].
@@ -349,6 +353,8 @@ impl Host {
             controls: VecDeque::new(),
             log_id: 0,
             video_paused_until_us: None,
+            probe: None,
+            next_probe_id: 1,
             ramp_until_us: None,
             last_drain_us: None,
             last_key_sent_us: None,
@@ -407,6 +413,7 @@ impl Host {
             | caps::SYSTEM_KEYS
             | caps::HOST_LOG
             | caps::VIDEO_PAUSE
+            | caps::NET_PROBE
     }
 
     fn encode(&mut self, m: &Message<'_>) -> Option<Vec<u8>> {
@@ -475,6 +482,7 @@ impl Host {
     pub fn wants_keyframe(&self, now_us: u64) -> bool {
         self.negotiated.is_some()
             && self.video_paused_until_us.is_none()
+            && !self.net_probe_active(now_us)
             && self.keyframe_wanted
             && self.last_key_ts_us.is_none_or(|t| now_us.saturating_sub(t) >= self.cfg.min_keyframe_gap_us)
     }
@@ -603,6 +611,14 @@ impl Host {
     /// l'orologio dell'host: se la pausa non è stata rinnovata in tempo finisce qui, e il prossimo frame sarà un
     /// keyframe. Chi chiama può sospendere l'encoder finché resta `true`.
     pub fn video_paused(&mut self, now_us: u64) -> bool {
+        if let Some((_, until)) = self.probe {
+            if now_us < until {
+                return true;
+            }
+            // fine della prova di rete: il video riparte da un keyframe, come al ritorno dal background
+            self.probe = None;
+            self.restart_video(now_us);
+        }
         match self.video_paused_until_us {
             Some(until) if now_us >= until => {
                 self.resume_video(now_us);
@@ -615,12 +631,41 @@ impl Host {
 
     fn resume_video(&mut self, now_us: u64) {
         if self.video_paused_until_us.take().is_some() {
-            // il client ha buttato il decoder: si riparte da un keyframe nuovo, senza aspettare il distanziamento
-            self.keyframe_wanted = true;
-            self.last_key_ts_us = None;
-            self.ramp_until_us = Some(now_us.saturating_add(RAMP_GRACE_US));
-            self.resume_started_us = Some(now_us);
+            self.restart_video(now_us);
         }
+    }
+
+    fn restart_video(&mut self, now_us: u64) {
+        // il client ha buttato il decoder: si riparte da un keyframe nuovo, senza aspettare il distanziamento
+        self.keyframe_wanted = true;
+        self.last_key_ts_us = None;
+        self.ramp_until_us = Some(now_us.saturating_add(RAMP_GRACE_US));
+        self.resume_started_us = Some(now_us);
+    }
+
+    /// `true` mentre è in corso una prova di rete ([`ControlCommand::NetProbe`]): il video è fermo e chi gestisce la
+    /// connessione spedisce i pacchetti della prova con [`Host::probe_datagram`].
+    pub fn net_probe_active(&self, now_us: u64) -> bool {
+        self.probe.is_some_and(|(_, until)| now_us < until)
+    }
+
+    /// Un pacchetto della prova di rete: numero `seq`, partenza `now_us`, `padding` byte di riempimento (al massimo
+    /// [`phantom_proto::MAX_PROBE_PADDING`]). `None` quando la prova è finita (o non c'è).
+    pub fn probe_datagram(&mut self, now_us: u64, seq: u32, padding: usize) -> Option<Vec<u8>> {
+        let (probe_id, until) = self.probe?;
+        if now_us >= until || self.closed.is_some() {
+            return None;
+        }
+        let fill = [0u8; phantom_proto::MAX_PROBE_PADDING];
+        let padding = &fill[..padding.min(fill.len())];
+        self.encode(&Message::Probe {
+            probe_id,
+            seq,
+            t_host_us: now_us,
+            rate_kbps: (phantom_proto::NET_PROBE_RATE_BPS / 1000) as u32,
+            duration_ms: (phantom_proto::NET_PROBE_DURATION_US / 1000) as u32,
+            padding,
+        })
     }
 
     /// Inizio dell'ultimo ritorno dal background ([`ControlCommand::ResumeVideo`] o scadenza della pausa), se il periodo
@@ -788,6 +833,10 @@ impl Host {
         if forgiving && previous.is_none_or(|t| now_us.saturating_sub(t) >= DRAIN_FORGIVE_US) {
             return false;
         }
+        // in P2P diretto, con la consegna al passo lo svuotamento è un blocco della radio (dalla 1.6.3)
+        if !self.rate.drain_justified() {
+            return false;
+        }
         self.on_send_stall(now_us);
         true
     }
@@ -860,7 +909,8 @@ impl Host {
             }
             Message::Stats(s) => {
                 // in pausa e subito dopo il ritorno il giudizio sarebbe falsato: si osserva soltanto
-                let quiet = self.video_paused_until_us.is_some() || self.in_ramp(now_us);
+                let quiet =
+                    self.video_paused_until_us.is_some() || self.in_ramp(now_us) || self.net_probe_active(now_us);
                 let verdict = if quiet { self.rate.observe_stats(now_us, &s) } else { self.rate.on_stats(now_us, &s) };
                 let load = match verdict {
                     rate::Verdict::Fine => fec::Load::Clear,
@@ -911,6 +961,14 @@ impl Host {
                         self.resume_video(now_us);
                         return out;
                     }
+                    ControlCommand::NetProbe => {
+                        // una prova alla volta; l'app la fa partire (thread di invio) quando legge il comando
+                        if self.net_probe_active(now_us) {
+                            return out;
+                        }
+                        self.probe = Some((self.next_probe_id, now_us.saturating_add(NET_PROBE_DURATION_US)));
+                        self.next_probe_id = self.next_probe_id.wrapping_add(1);
+                    }
                     _ => {}
                 }
                 if self.controls.len() == MAX_PENDING_CONTROLS {
@@ -922,6 +980,11 @@ impl Host {
         }
         out
     }
+}
+
+/// Dimensione sul filo di un pacchetto della prova con `padding` byte di riempimento.
+fn bytes_len_of_probe(padding: usize) -> usize {
+    phantom_proto::HEADER_LEN + phantom_proto::PROBE_HEADER_LEN + padding
 }
 
 /// Lato client (iPhone): riceve video, sincronizza l'orologio, manda NACK, richieste di keyframe e tocco.
@@ -958,6 +1021,7 @@ pub struct Client {
     /// Ultimo rapporto dell'host (telemetria).
     host_report: Option<HostReport>,
     host_log: Option<HostLogAssembly>,
+    probe: probe::ProbeRecorder,
 }
 
 /// Log dell'host in arrivo a pezzi.
@@ -1007,6 +1071,7 @@ impl Client {
             delivered: Vec::new(),
             host_report: None,
             host_log: None,
+            probe: probe::ProbeRecorder::default(),
         }
     }
 
@@ -1051,6 +1116,7 @@ impl Client {
             | caps::SYSTEM_KEYS
             | caps::HOST_LOG
             | caps::VIDEO_PAUSE
+            | caps::NET_PROBE
     }
 
     /// Frame consegnati dal ricevitore dall'ultima chiamata, nell'ordine di arrivo: chi usa il client per un'app li
@@ -1110,6 +1176,27 @@ impl Client {
         let seq = self.ctrl_seq;
         self.ctrl_seq = self.ctrl_seq.wrapping_add(1);
         self.encode(&Message::Control { ctrl_seq: seq, command })
+    }
+
+    /// Chiede all'host una prova di rete ([`ControlCommand::NetProbe`]): per [`NET_PROBE_DURATION_US`] il video si ferma
+    /// e arrivano i pacchetti della prova. `None` se la sessione non è aperta o l'host non la conosce.
+    pub fn request_net_probe(&mut self, now_us: u64) -> Option<Vec<u8>> {
+        if self.negotiated?.caps & caps::NET_PROBE == 0 {
+            return None;
+        }
+        let d = self.send_control(ControlCommand::NetProbe)?;
+        self.probe.requested(now_us);
+        Some(d)
+    }
+
+    /// A che punto è la prova di rete, se ne è stata chiesta una.
+    pub fn net_probe_progress(&self, now_us: u64) -> Option<probe::ProbeProgress> {
+        self.probe.progress(now_us)
+    }
+
+    /// Riassunto e traccia dell'ultima prova di rete, per la diagnosi.
+    pub fn net_probe_report(&self) -> Option<String> {
+        self.probe.report()
     }
 
     /// Chiede all'host di fermare (`true`) o far ripartire (`false`) il video, per esempio quando l'app va in
@@ -1204,6 +1291,8 @@ impl Client {
                     if accepted {
                         self.last_pong_us = Some(now_us);
                     }
+                    let rtt = now_us.saturating_sub(t0).saturating_sub(t_host_tx_us.saturating_sub(t_host_rx_us));
+                    self.probe.record_rtt(now_us, rtt.min(u64::from(u32::MAX)) as u32);
                 }
             }
             Message::Audio(a) => {
@@ -1226,6 +1315,11 @@ impl Client {
             }
             Message::HostReport(r) => {
                 self.host_report = Some(r);
+            }
+            Message::Probe { probe_id, seq, t_host_us, rate_kbps, duration_ms, padding } => {
+                let bytes = bytes_len_of_probe(padding.len());
+                let packet = probe::ProbePacket { probe_id, seq, t_host_us, rate_kbps, duration_ms, bytes };
+                self.probe.record(now_us, packet);
             }
             Message::HostLog { log_id, part, parts, bytes } => {
                 let fresh = self.host_log.as_ref().is_none_or(|a| a.log_id != log_id);
@@ -2281,5 +2375,66 @@ mod queue_drain {
             "dopo 20 s tranquilli si perdona di nuovo"
         );
         assert_eq!(host.target_bitrate_bps(), after);
+    }
+}
+
+#[cfg(test)]
+mod net_probe {
+    use super::*;
+
+    /// L'iPhone chiede la prova: l'host ferma il video, spedisce i pacchetti, il client li registra; alla fine il video
+    /// riparte da un keyframe e la traccia è nella diagnosi.
+    #[test]
+    fn probe_pauses_video_records_arrivals_and_resumes_with_a_keyframe() {
+        let cfg = SessionConfig::default();
+        let mut client = Client::new(cfg.clone());
+        let mut host = Host::new(cfg);
+        let hello = client.tick(0).remove(0);
+        let ack = host.on_datagram(0, &hello).remove(0);
+        client.on_datagram(0, &ack);
+        assert!(host.probe_datagram(0, 0, 100).is_none(), "nessuna prova in corso");
+
+        let req = client.request_net_probe(1_000_000).expect("richiesta");
+        host.on_datagram(1_000_000, &req);
+        assert_eq!(host.take_control(), Some(ControlCommand::NetProbe), "l'app avvia il thread di invio");
+        assert!(host.net_probe_active(1_000_000));
+        assert!(host.video_paused(1_100_000));
+        assert!(host.send_frame(1, true, 1_100_000, &[1, 2, 3]).is_empty(), "niente video durante la prova");
+        host.request_keyframe();
+        assert!(!host.wants_keyframe(1_200_000));
+
+        // una seconda richiesta durante la prova non ne apre un'altra
+        host.on_datagram(1_500_000, &client.request_net_probe(1_500_000).expect("richiesta"));
+        assert_eq!(host.take_control(), None);
+
+        for seq in 0..500u32 {
+            let t = 1_000_000 + u64::from(seq) * 1000;
+            let d = host.probe_datagram(t, seq, phantom_proto::MAX_PROBE_PADDING).expect("pacchetto");
+            assert_eq!(d.len(), phantom_proto::MAX_DATAGRAM);
+            if seq % 50 != 7 {
+                client.on_datagram(t + 40_000, &d);
+            }
+        }
+        let p = client.net_probe_progress(2_000_000).expect("in corso");
+        assert!(p.running);
+        assert_eq!(p.received, 490);
+        let report = client.net_probe_report().expect("resoconto");
+        assert!(report.contains("persi 10"), "{report}");
+        assert!(probe::DeliveryTrace::parse(&report).is_some());
+
+        let end = 1_000_000 + NET_PROBE_DURATION_US;
+        assert!(host.probe_datagram(end, 9_999, 100).is_none(), "la prova finisce da sola");
+        assert!(!host.video_paused(end));
+        assert!(host.wants_keyframe(end), "il video riparte da un keyframe");
+    }
+
+    /// Un host senza la funzione (versione precedente) non riceve la richiesta.
+    #[test]
+    fn old_host_gets_no_probe_request() {
+        let cfg = SessionConfig::default();
+        let mut client = Client::new(cfg);
+        let hello = client.tick(0).remove(0);
+        let _ = hello;
+        assert!(client.request_net_probe(0).is_none(), "sessione non aperta");
     }
 }

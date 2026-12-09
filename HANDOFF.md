@@ -1,9 +1,62 @@
 # Handoff
 
 Scritto: 2026-11-20; aggiornato il 2026-11-24 con la **v1.5.0** (frammenti che seguono la MTU, stalli assorbiti dalla coda, qualità stabile con backoff delle risalite, parità adattiva, ritorno in LAN, diagnosi in un tocco, HUD compatta, silenzio e video in pausa in background, avvio automatico dell'host, limiti di QP, README). Roadmap completa nel documento di progetto «claude/PHANTOM-HANDOFF-ROADMAP.md».
-Branch: main - base `4c74944` (v1.6.1, commit e tag dell'utente) + v1.6.2 consegnata come diff (vedi «Uncommitted changes»). I commit li fa l'utente: si consegna un `.diff` e un messaggio di commit, niente `format-patch`.
+Branch: main - base `574d19f` (v1.6.2 + correzione CI del CHANGELOG, commit e tag dell'utente) + v1.6.3 consegnata come diff (vedi «Uncommitted changes»). I commit li fa l'utente: si consegna un `.diff` e un messaggio di commit, niente `format-patch`.
 Cartella sul PC: `C:\Users\Giovanni\Documents\Progetti personali\Phantom\Phantom` (spostata dall'utente).
 Archivio locale: `archive/f0-avsamplebuffer` - commit 04361a0
+
+## Esito dei test 1.6.2 (07/12, in auto) e risposta della 1.6.3 (08/12)
+
+Una diagnosi (07/12 sera): P2P su 5G in movimento (auto), ritorno a casa e uscita di nuovo.
+- Latenza 72 ms (p95 100) contro 292/339 della 1.6.1. Ritorno in LAN funzionante: «LAN di nuovo raggiungibile
+  (192.168.1.118:47800): passo dal P2P alla LAN», poi P2P uscendo e di nuovo LAN.
+- Bitrate ancora 1,0–1,2 Mbit/s; svuotamenti 9,8–10,8/min, frame saltati 142–348/min, 1946 keyframe; righe con
+  100–134 frame saltati in 5 s (blocchi di 3–4 s in auto). La riga «Bitrate ridotto dalle statistiche» (nuova nella
+  1.6.2) ha dato il motivo: in tutto 86 tagli per svuotamento, 38 per coda, 6 per perdite; in 25 righe di taglio su 27
+  il consegnato era l'85–125% dello spedito.
+- Audio con CarPlay: 2–3 s udibili, poi ~30 s di silenzio.
+
+Valutazione condivisa con l'utente: dalla 1.5.0 ogni versione ha tolto un meccanismo che teneva giù il bitrate e ne è
+emerso un altro; il banco prometteva 16, 13, 11,5 Mbit/s e il 5G vero dava 1. Due cause strutturali: (1) a un blocco
+della radio si reagisce buttando frame già codificati, quindi keyframe a ogni blocco, e cinque meccanismi (trasporto,
+svuotamento, controllo del bitrate, qualità adattiva, parità) reagiscono allo stesso evento; (2) il banco usa reti
+immaginate. Piano deciso: **1.6.3 «di misura»** (prova di rete, audio CarPlay, due correzioni ai tagli) e poi
+**1.7.0 come punto di svolta**: encoder alimentato via GPU (SurfaceTexture → EGL → superficie dell'encoder) per non
+codificare quando la rete è ferma invece di buttare frame codificati; LTR per le perdite vere; un solo controllo del
+bitrate; tutto collaudato sulle tracce reali. Criteri «ci siamo» sul 5G in auto: frame saltati < 2%, meno di un
+keyframe al minuto, bitrate mediano > 4 Mbit/s, latenza p95 < 150 ms, LAN invariata. PiP e altre funzioni slittano
+alla 1.8.0.
+
+Risposta della 1.6.3:
+- **Prova di rete**: `ControlCommand::NetProbe` (16), `Message::Probe` (17, intestazione 26 B + riempimento),
+  `caps::NET_PROBE`. L'host (core) mette il video in pausa per `NET_PROBE_DURATION_US` (90 s) e alla fine riparte da
+  un keyframe; `PhantomHost::start_net_probe` (Kotlin lo chiama al comando) avvia un thread nativo che spedisce a
+  `NET_PROBE_RATE_BPS` (24 Mbit/s) con `set_ramp_floor` al ritmo della prova, numerando solo i pacchetti spediti e
+  aspettando se la coda di invio supera 96 KB (così i buchi sono perdite della rete). Il client (`probe::ProbeRecorder`)
+  registra arrivi, perdite e ritardo relativo (arrivo − partenza rispetto al minimo, niente sincronia) e i RTT dei
+  ping; `net_probe_report` dà riassunto + traccia «traccia v1» a intervalli di 10 ms («arrivati:ritardo[:persi]», «-»
+  vuoto) + «rtt v1». iPhone: riga «Prova di rete (90 s, video in pausa)» sotto la griglia dell'HUD (la griglia a 3
+  colonne resta piena), avanzamento nel testo del pulsante, diario all'avvio e alla fine, sezione «== Prova di rete
+  ==» in fondo alla diagnosi. Log Android: «Prova di rete chiesta…», «Prova di rete in corso: video in pausa», «Prova di
+  rete finita (N pacchetti spediti): video ripreso».
+- **Banco**: `phantom-netsim::DeliveryOpportunities` (capacità per intervallo, coda FIFO, capacità non usata persa,
+  traccia ripetuta); `probe::DeliveryTrace::parse` legge la diagnosi; `from_trace` nel banco (andata = traccia + metà
+  del RTT minimo, ritorno = metà RTT + jitter 0–20 ms, contenuto da telefono). Uso:
+  `PHANTOM_TRACE=diagnosi.txt PHANTOM_TIMELINE=1 PHANTOM_SCENARIO=traccia cargo test --release -p phantom-core --test
+  e2e_transport transport_timeline -- --ignored --nocapture`, e il report la include. Test con traccia sintetica
+  (12 Mbit/s, blocco di 1 s ogni 8 s): 8,9 Mbit/s, 535/588 frame.
+- **Tagli**: `RateController::drain_justified` (P2P diretto: svuotamento taglia solo con consegnato < 85%, carico
+  vero e niente silenzio; altrimenti `CutCounters::drain_spared`), `PERSISTENT_RATIO` 0,97 per la coda persistente in
+  P2P diretto.
+- **Audio CarPlay** (`AudioPlayer.swift`): con CarPlay/AirPlay niente correzione della velocità (cambiarla fa svuotare
+  il renderer, documentazione Apple); osservatore di `AVSampleBufferAudioRendererWasFlushedAutomatically` → orologio
+  fermo e risincronizzazione; ritardo dell'uscita (`AVAudioSession.outputLatency`) sommato alla posizione data al
+  buffer e sottratto all'orologio alla risincronizzazione; osservatore dei cambi di uscita; diario «Uscita audio: …
+  · ritardo N ms», «Audio svuotato dal sistema…».
+
+Da fare nei test della 1.6.3: **2–3 prove di rete in auto** (anche una a casa via P2P e una ferma su 5G), poi la
+diagnosi; audio in auto con CarPlay (righe «Uscita audio: … (CarPlay)» nel diario); bitrate su 5G e righe dei tagli
+con «svuotamenti senza taglio».
 
 ## Esito dei test 1.6.1 (05–07/12) e risposta della 1.6.2 (07/12)
 
@@ -440,6 +493,12 @@ Atteso: cinque blocchi, ognuno con «Tutti i test superati» (l'ultimo è
 «sessione (apertura e chiusura)»).
 
 ## Uncommitted changes
+
+**v1.6.3** (base: commit `574d19f` = v1.6.2 + correzione CI). Consegnata come `phantom-v1.6.3.diff` + messaggio di
+commit, preparata dal clone del container con il PC spento. Verifiche nel container come per la 1.6.2 (vedi sotto),
+più i test nuovi: `probe` (core), `net_probe` (core), `delivery_opportunities_*` (netsim),
+`recorded_trace_replays_in_the_bench` (banco). Swift e la chiamata Kotlin a `startNetProbe` non sono compilabili qui:
+la verifica vera è la CI (`ios.yml`, `android-app.yml`).
 
 **v1.6.2** (base: v1.6.1 = commit `4c74944`). Consegnata come `phantom-v1.6.2.diff` + messaggio di commit, preparata
 dal clone del container (PC acceso, diff scritto anche nella cartella del repo). Verificato nel container: fmt, clippy

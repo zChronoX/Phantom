@@ -2,6 +2,52 @@
 
 Le note di ogni release vengono prese da qui dalla CI (sezione `## [x.y.z]` che corrisponde al tag `vx.y.z`).
 
+## [1.6.3] - 2026-12-08
+
+Versione «di misura» prima della 1.7.0. I test della 1.6.2 in auto (07/12) hanno mostrato latenza molto migliore
+(72 ms, p95 100, contro 292/339) e il ritorno in LAN finalmente funzionante, ma bitrate ancora a 1,0–1,2 Mbit/s: la
+nuova riga di log dei tagli ha mostrato che a tenerlo giù erano 86 tagli per svuotamento e 38 per coda persistente,
+quasi sempre con il collegamento che consegnava l'85–125% di quanto spedito. E in auto, con CarPlay, l'audio si
+sentiva per 2–3 secondi e poi spariva per mezzo minuto.
+
+### Prova di rete
+- **Nuovo pulsante «Prova di rete» nel pannello dell'HUD** (se il telefono Android ha la 1.6.3): per 90 s il video si
+  ferma e l'host spedisce pacchetti pieni a 24 Mbit/s, con il minimo del trasporto a quel ritmo, così il collegamento
+  lavora al limite; l'iPhone registra quando arriva ogni pacchetto. Alla fine il diario riassume il risultato e la
+  diagnosi contiene la sezione «Prova di rete»: consegna media e per secondo, blocchi, perdite, ritardo e la traccia
+  intervallo per intervallo (10 ms). Con i dati illimitati non costa nulla; sulla rete di casa satura per 90 s
+  l'upload della linea.
+- Il banco di prova riproduce la traccia (`PHANTOM_TRACE=<diagnosi> PHANTOM_SCENARIO=traccia`): la 1.7.0 si collauderà
+  sul collegamento vero, blocchi in auto compresi, invece che su un modello immaginato.
+
+### Bitrate in P2P
+- **Uno svuotamento della coda non abbassa più il bitrate se il collegamento consegna quanto si spedisce**: in P2P
+  diretto è un blocco della radio, non un bitrate troppo alto, e tagliare non lo evita (nei test della 1.6.2 gli
+  svuotamenti continuavano allo stesso ritmo anche a 1 Mbit/s). In LAN e via relay come prima.
+- **La coda alta che dura abbassa il bitrate solo se il consegnato resta sotto il 97%** di quanto spedito: nei test
+  della 1.6.2 scattava anche con il 100–113%, perché sul 5G vero gli episodi di ritardo della radio durano più di
+  600 ms.
+- La riga «Bitrate ridotto dalle statistiche» conta anche gli svuotamenti che non hanno tagliato.
+
+### Audio con CarPlay
+- **L'audio non sparisce più per mezzo minuto in auto**: il renderer audio di iOS butta via l'audio già in coda quando
+  cambia la velocità di riproduzione con CarPlay e AirPlay, e Phantom la ritoccava di continuo (±0,5%) per seguire
+  la deriva tra gli orologi di Android e iPhone. Con queste uscite la correzione ora è spenta; dopo uno svuotamento
+  automatico (anche al cambio di uscita) l'audio riparte subito invece di restare muto finché il buffer non se ne
+  accorgeva; il ritardo dell'uscita (centinaia di ms con CarPlay e Bluetooth) entra nell'anticipo con cui si
+  consegnano i pacchetti.
+- Diario dell'iPhone: uscita audio e suo ritardo all'avvio e a ogni cambio, svuotamenti automatici.
+
+### Sviluppo
+- Protocollo: `ControlCommand::NetProbe` (16), `Message::Probe` (tipo 17), `caps::NET_PROBE`; host e client più
+  vecchi si riconoscono e non la usano.
+- Core: modulo `probe` (`ProbeRecorder`, `DeliveryTrace`), `Host::probe_datagram`/`net_probe_active`,
+  `Client::request_net_probe`/`net_probe_progress`/`net_probe_report`, `RateController::drain_justified`,
+  `PERSISTENT_RATIO`, `CutCounters::drain_spared`. FFI: `PhantomHost::start_net_probe` (thread nativo),
+  `net_probe_active`, `net_probe_sent`; `PhantomClient::request_net_probe`, `net_probe_progress`, `net_probe_report`.
+- `phantom-netsim`: `DeliveryOpportunities`, collegamento a opportunità di consegna (stile Mahimahi) con coda, blocchi
+  e traccia che si ripete. Banco: `from_trace`, test `recorded_trace_replays_in_the_bench`.
+
 ## [1.6.2] - 2026-12-07
 
 Correzioni guidate dai test della 1.6.1 (05–07/12). Sul 5G la 1.6.1 aveva tolto le perdite e allargato la finestra
