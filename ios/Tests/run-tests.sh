@@ -52,3 +52,10 @@ mkdir -p "$OUT/pairing"
 cp PairingModelsTests.swift "$OUT/pairing/main.swift"
 swiftc -O -o "$OUT/run-pairing" ../PhantomF0/TouchMapper.swift ../PhantomF0/PairingModels.swift "$OUT/pairing/main.swift"
 "$OUT/run-pairing"
+
+echo
+echo "== riepilogo della sessione per la diagnosi"
+mkdir -p "$OUT/summary"
+cp SessionSummaryTests.swift "$OUT/summary/main.swift"
+swiftc -O -o "$OUT/run-summary" ../PhantomF0/SessionSummary.swift "$OUT/summary/main.swift"
+"$OUT/run-summary"

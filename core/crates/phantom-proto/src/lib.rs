@@ -520,6 +520,20 @@ pub struct HostReport {
     /// Frame saltati alla sorgente perché la coda di invio era troppo piena (cumulativo). Campo aggiunto in coda:
     /// un rapporto senza vale 0.
     pub frames_skipped: u32,
+    /// Dalla 1.7.1, cumulativi (un rapporto senza vale 0): keyframe decisi dall'encoder da solo (I-frame periodici).
+    pub keyframes_periodic: u32,
+    /// Keyframe chiesti dal client (perdite, decoder).
+    pub keyframes_client: u32,
+    /// Keyframe chiesti dall'host stesso (coda svuotata, datagrammi scartati).
+    pub keyframes_host: u32,
+    /// Keyframe di avvio: sessione aperta, ritorno dal background o dalla prova di rete, encoder nuovo.
+    pub keyframes_restart: u32,
+    /// Immagini dello schermo lasciate passare perché l'encoder era ancora occupato con le precedenti (encoder
+    /// alimentato dalla GPU, cumulativo): non sono frame persi, l'encoder prende la più recente.
+    pub frames_encoder_busy: u32,
+    /// Immagini dello schermo non codificate perché la coda di invio era piena (encoder trattenuto, cumulativo): sono
+    /// già comprese in `frames_skipped`, che per le app più vecchie le conta insieme ai frame buttati.
+    pub frames_held: u32,
 }
 
 /// Pacchetto audio codificato a bassa latenza.
@@ -847,6 +861,12 @@ impl Message<'_> {
                 put_u32(out, r.keyframes);
                 out.push(r.thermal_level);
                 put_u32(out, r.frames_skipped);
+                put_u32(out, r.keyframes_periodic);
+                put_u32(out, r.keyframes_client);
+                put_u32(out, r.keyframes_host);
+                put_u32(out, r.keyframes_restart);
+                put_u32(out, r.frames_encoder_busy);
+                put_u32(out, r.frames_held);
             }
         }
         if out.len() - start > MAX_DATAGRAM {
@@ -1079,6 +1099,12 @@ pub fn decode(buf: &[u8]) -> Result<(Header, Message<'_>), DecodeError> {
             thermal_level: r.u8()?,
             // campi aggiunti dopo la prima versione: assenti = 0; eventuali campi futuri si ignorano
             frames_skipped: if r.done() { 0 } else { r.u32()? },
+            keyframes_periodic: if r.done() { 0 } else { r.u32()? },
+            keyframes_client: if r.done() { 0 } else { r.u32()? },
+            keyframes_host: if r.done() { 0 } else { r.u32()? },
+            keyframes_restart: if r.done() { 0 } else { r.u32()? },
+            frames_encoder_busy: if r.done() { 0 } else { r.u32()? },
+            frames_held: if r.done() { 0 } else { r.u32()? },
         }),
     };
     if matches!(msg, Message::HostReport(_)) && !r.done() {
@@ -1121,9 +1147,31 @@ mod tests {
     #[test]
     fn host_report_is_forward_and_backward_compatible() {
         let hdr = Header { conn_id: 1, seq: 2 };
-        let full = HostReport { encoder_fps_x10: 600, frames_skipped: 9, ..HostReport::default() };
+        let full = HostReport {
+            encoder_fps_x10: 600,
+            frames_skipped: 9,
+            keyframes_periodic: 3,
+            keyframes_client: 4,
+            keyframes_host: 5,
+            keyframes_restart: 6,
+            frames_encoder_busy: 7,
+            frames_held: 8,
+            ..HostReport::default()
+        };
         let bytes = Message::HostReport(full).encode(hdr).expect("codifica");
-        let old = &bytes[..bytes.len() - 4];
+        match decode(&bytes).expect("rapporto completo") {
+            (_, Message::HostReport(r)) => assert_eq!(r, full),
+            other => panic!("atteso HostReport, arrivato {other:?}"),
+        }
+        // rapporto della 1.7.0: senza i sei campi della 1.7.1
+        let v170 = &bytes[..bytes.len() - 24];
+        match decode(v170).expect("rapporto della 1.7.0") {
+            (_, Message::HostReport(r)) => {
+                assert_eq!((r.frames_skipped, r.keyframes_client, r.frames_encoder_busy), (9, 0, 0))
+            }
+            other => panic!("atteso HostReport, arrivato {other:?}"),
+        }
+        let old = &bytes[..bytes.len() - 28];
         match decode(old).expect("rapporto della 1.3.0") {
             (_, Message::HostReport(r)) => assert_eq!((r.encoder_fps_x10, r.frames_skipped), (600, 0)),
             other => panic!("atteso HostReport, arrivato {other:?}"),
@@ -1270,6 +1318,12 @@ mod tests {
             keyframes: 7,
             thermal_level: 1,
             frames_skipped: 42,
+            keyframes_periodic: 2,
+            keyframes_client: 3,
+            keyframes_host: 1,
+            keyframes_restart: 1,
+            frames_encoder_busy: 17,
+            frames_held: 40,
         }));
     }
 

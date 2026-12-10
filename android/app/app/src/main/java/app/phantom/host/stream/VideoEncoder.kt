@@ -132,6 +132,13 @@ class VideoEncoder private constructor(
         // I-frame periodici lunghi (10 s, stile scrcpy): Phantom usa già FEC XOR + NACK + keyframe
         // on-demand, evitando i micro-lag e gli sprechi di banda dei keyframe ogni 2 secondi.
         private const val KEYFRAME_INTERVAL_SEC = 10
+        /**
+         * Con l'intra-refresh attivo l'immagine si ripulisce da sola in un secondo e le perdite si recuperano con le
+         * ritrasmissioni o con un keyframe chiesto: l'I-frame periodico serve solo da rete di sicurezza (dalla 1.7.1).
+         * Nei test del 10/12 i periodici ogni 10 s erano 6 dei ~20 keyframe al minuto, e ognuno è un picco di bitrate
+         * che su 5G riempie la coda.
+         */
+        private const val KEYFRAME_INTERVAL_WITH_REFRESH_SEC = 60
         /** Limiti di quantizzazione (H.264 e HEVC, scala 0–51) con gli hint a bassa latenza, da Android 12. */
         private const val QP_MIN = 12
         private const val QP_MAX = 45
@@ -285,7 +292,10 @@ class VideoEncoder private constructor(
                     setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
                     setInteger(MediaFormat.KEY_BIT_RATE, clampedBitrate)
                     setInteger(MediaFormat.KEY_FRAME_RATE, actualFps)
-                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, KEYFRAME_INTERVAL_SEC)
+                    setInteger(
+                        MediaFormat.KEY_I_FRAME_INTERVAL,
+                        if (intraRefresh) KEYFRAME_INTERVAL_WITH_REFRESH_SEC else KEYFRAME_INTERVAL_SEC,
+                    )
                     setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
                     if (limitInputFps && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                         // Lo schermo del Redmi va a 120 Hz: senza tetto il display virtuale manda fino a 120 frame al

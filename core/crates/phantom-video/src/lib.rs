@@ -386,6 +386,10 @@ pub struct ReceiverStats {
     pub keyframe_requests: u64,
     /// Di cui ripetizioni, perché il keyframe atteso non era arrivato.
     pub key_retries: u64,
+    /// Di cui per una perdita che la ritrasmissione non ha salvato (motivo 0, dalla 1.7.1).
+    pub key_after_loss: u64,
+    /// Di cui chieste dall'app perché il decoder ha perso un frame (motivo 2, dalla 1.7.1).
+    pub key_decoder: u64,
     /// Frammenti arrivati per un frame già consegnato o scartato.
     pub late_fragments: u64,
     /// Frammenti già ricevuti.
@@ -811,6 +815,11 @@ impl VideoReceiver {
     /// arrivato).
     fn request_keyframe(&mut self, now_us: u64, reason: u8, out: &mut Vec<Output>) {
         self.stats.keyframe_requests += 1;
+        match reason {
+            0 => self.stats.key_after_loss += 1,
+            2 => self.stats.key_decoder += 1,
+            _ => {}
+        }
         self.last_key_request_us = Some(now_us);
         out.push(Output::RequestKeyframe { last_good_frame: self.last_good, reason });
     }

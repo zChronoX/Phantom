@@ -740,6 +740,10 @@ class PhantomHostSession(
                 var reportBytes = 0L
                 var encodeLatencySumUs = 0L
                 var encodeLatencyCount = 0
+                // Finestra del riepilogo dell'encoder nel log, 30 s (dalla 1.7.1, protetta da `statsLock`)
+                var encodeLogSumUs = 0L
+                var encodeLogCount = 0
+                var encodeLogMaxUs = 0L
 
                 val controlThread = Thread({
                     var lastBitrateCheckMs = SystemClock.elapsedRealtime()
@@ -762,6 +766,12 @@ class PhantomHostSession(
                     // encoder trattenuto con la coda piena (dalla 1.7.0, con la GPU)
                     var loggedHolds = 0uL
                     var loggedHeldFrames = 0uL
+                    // riepiloghi della 1.7.1: encoder ogni 30 s, keyframe per causa ogni minuto
+                    var lastEncoderLogMs = lastBitrateCheckMs
+                    var loggedBusy = 0L
+                    var loggedResyncs = 0L
+                    var lastKeyLogMs = lastBitrateCheckMs
+                    var loggedKeys = longArrayOf(0L, 0L, 0L, 0L)
                     var loggedFecGroup = -1
                     while (running.get() && clientActive.get() && !conn.isClosed() && !phantomHost.isClosed()) {
                         val nowMs = SystemClock.elapsedRealtime()
@@ -957,8 +967,79 @@ class PhantomHostSession(
                                 // con la GPU i frame non si buttano dopo l'encoder ma non si codificano: per l'HUD sono saltati lo stesso
                                 framesSkipped = (framesSkipped.get() + phantomHost.counters().framesHeld.toLong())
                                     .coerceIn(0L, UInt.MAX_VALUE.toLong()).toUInt(),
+                                // i keyframe per causa li mette l'host (dalla 1.7.1)
+                                keyframesPeriodic = 0u,
+                                keyframesClient = 0u,
+                                keyframesHost = 0u,
+                                keyframesRestart = 0u,
+                                framesEncoderBusy = (pumpRef.get()?.framesEncoderBusy?.get() ?: 0L)
+                                    .coerceIn(0L, UInt.MAX_VALUE.toLong()).toUInt(),
+                                // le immagini trattenute da sole: l'iPhone le separa dai frame buttati
+                                framesHeld = phantomHost.counters().framesHeld.toLong()
+                                    .coerceIn(0L, UInt.MAX_VALUE.toLong()).toUInt(),
                             )
                             phantomHost.hostReport(info)?.let { sendCounted(it) }
+                        }
+
+                        // Riepilogo dell'encoder ogni 30 s (dalla 1.7.1): tempo dalla cattura all'uscita e immagini che hanno
+                        // aspettato l'encoder. Nei test del 10/12 la «codifica» in LAN era 463 ms: le immagini si accodavano
+                        // davanti all'encoder (vedi GlFramePump), e il log non lo diceva.
+                        if (nowMs - lastEncoderLogMs >= 30_000L) {
+                            val elapsedS = (nowMs - lastEncoderLogMs) / 1000.0
+                            lastEncoderLogMs = nowMs
+                            val avgUs: Long
+                            val maxUs: Long
+                            val frames: Int
+                            synchronized(statsLock) {
+                                frames = encodeLogCount
+                                avgUs = if (encodeLogCount > 0) encodeLogSumUs / encodeLogCount else 0L
+                                maxUs = encodeLogMaxUs
+                                encodeLogSumUs = 0L
+                                encodeLogCount = 0
+                                encodeLogMaxUs = 0L
+                            }
+                            val p = pumpRef.get()
+                            val busy = p?.framesEncoderBusy?.get() ?: loggedBusy
+                            val resyncs = p?.encoderResyncs?.get() ?: loggedResyncs
+                            if (frames > 0) {
+                                val gpuText = if (p != null) {
+                                    " · immagini in attesa dell'encoder ${(busy - loggedBusy).coerceAtLeast(0L)}, " +
+                                        "al massimo ${p.takeMaxInFlight()} in lavorazione" +
+                                        (if (resyncs > loggedResyncs) ", conto ripartito ${resyncs - loggedResyncs} volte" else "")
+                                } else {
+                                    ""
+                                }
+                                onLog(
+                                    "Encoder (ultimi 30 s): ${"%.0f".format(java.util.Locale.ROOT, frames / elapsedS)} fps, " +
+                                        "codifica media ${avgUs / 1000} ms (massima ${maxUs / 1000} ms)$gpuText",
+                                )
+                            }
+                            // un encoder nuovo ha una pompa nuova con i contatori da zero
+                            loggedBusy = if (p != null) busy else 0L
+                            loggedResyncs = if (p != null) resyncs else 0L
+                        }
+
+                        // Keyframe per causa, una riga al minuto se ce ne sono stati (dalla 1.7.1)
+                        if (nowMs - lastKeyLogMs >= 60_000L) {
+                            lastKeyLogMs = nowMs
+                            try {
+                                val c = phantomHost.counters()
+                                val now = longArrayOf(
+                                    c.keyframesPeriodic.toLong(),
+                                    c.keyframesClient.toLong(),
+                                    c.keyframesHost.toLong(),
+                                    c.keyframesRestart.toLong(),
+                                )
+                                val d = LongArray(4) { (now[it] - loggedKeys[it]).coerceAtLeast(0L) }
+                                if (d.sum() > 0L) {
+                                    onLog(
+                                        "Keyframe (ultimo minuto): ${d.sum()} · periodici ${d[0]}, chiesti dall'iPhone ${d[1]}, " +
+                                            "dall'host ${d[2]}, di avvio ${d[3]}",
+                                    )
+                                }
+                                loggedKeys = now
+                            } catch (_: Throwable) {
+                            }
                         }
 
                         if (nowMs - lastNetLogMs >= 5_000L) {
@@ -1128,6 +1209,8 @@ class PhantomHostSession(
                     pumpRef.set(pump)
                     val cap = captureFactory.attachSurface(pump?.inputSurface ?: enc.inputSurface, enc.actualWidth, enc.actualHeight, curSrcW, curSrcH)
                     currentCapture = cap
+                    // il primo frame di un encoder nuovo è un keyframe: si conta fra quelli di avvio, non fra i periodici
+                    phantomHost.noteEncoderRestart()
                     if (videoPaused.get()) {
                         // encoder nuovo (es. rotazione) mentre l'iPhone è in background: resta sospeso anche lui
                         enc.setSuspended(true)
@@ -1153,8 +1236,13 @@ class PhantomHostSession(
                             if (encodeUs in 0L..2_000_000L) {
                                 encodeLatencySumUs += encodeUs
                                 encodeLatencyCount++
+                                encodeLogSumUs += encodeUs
+                                encodeLogCount++
+                                if (encodeUs > encodeLogMaxUs) encodeLogMaxUs = encodeUs
                             }
                         }
+                        // un posto libero nell'encoder: la pompa può passargli l'immagine successiva (dalla 1.7.1)
+                        pumpRef.get()?.onEncoded()
                         // Frammentazione e invio in una sola chiamata Rust: niente più un passaggio JNA per pacchetto.
                         // Se la coda di invio è troppo piena il core salta il frame (si svuota e riparte da un solo
                         // keyframe) invece di accumulare secondi di ritardo.

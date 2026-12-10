@@ -1,11 +1,15 @@
 # Stato del lavoro
 
-Ultimo aggiornamento: 2026-12-09. Branch `main`, base `03a0298` (v1.6.3) più la v1.7.0 (diff consegnato).
+Ultimo aggiornamento: 2026-12-10. Branch `main`, base `d339a7a` (v1.7.0 + correzione della CI) più la v1.7.1 (diff consegnato).
 Roadmap fino alla 2.0.0: documento di progetto «claude/PHANTOM-HANDOFF-ROADMAP.md».
 Regole di lavoro in `AGENTS.md`; ripresa in `HANDOFF.md`.
 
 ## Ultime release
 
+- **v1.7.1** (2026-12-10): correzioni dopo i test della 1.7.0 a casa (5G a 14,8 Mbit/s mediani, 0 svuotamenti). L'encoder
+  alimentato dalla GPU non riceve più immagini di quante ne codifica (in LAN la codifica era arrivata a 463 ms); in LAN
+  un taglio con l'encoder trattenuto non dimezza più il bitrate (era sceso a 720p); I-frame periodici ogni 60 s con
+  l'intra-refresh; keyframe contati per causa; riepilogo dell'intera sessione nella diagnosi con i criteri «ci siamo».
 - **v1.7.0** (2026-12-09): il punto di svolta. Meno keyframe: un frammento perso aspetta la ritrasmissione invece di
   diventare un keyframe dopo 60 ms (meno di un RTT del 5G), e l'encoder è alimentato dalla GPU, che con la rete ferma
   non codifica invece di buttare frame già codificati. Un solo controllo del bitrate in P2P (finestra lunga, discesa

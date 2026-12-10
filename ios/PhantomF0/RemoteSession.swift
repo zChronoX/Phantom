@@ -69,6 +69,8 @@ final class RemoteSession: ObservableObject {
     @Published private(set) var netProbeStatus: String?
     /// Prova di rete chiesta e non ancora conclusa (solo da `ioQueue`).
     private var netProbeWatching = false
+    /// Riepilogo della sessione per la diagnosi (dalla 1.7.1). Solo da `ioQueue`.
+    private var sessionSummary = SessionSummary()
     private var netProbeLastSecond: UInt32 = .max
 
     var onSample: ((CMSampleBuffer, Bool) -> Void)?
@@ -182,6 +184,8 @@ final class RemoteSession: ObservableObject {
         CrashLog.mark("RemoteSession: avvio")
 
         ioQueue.async { [weak self] in
+            // riepilogo per la diagnosi: una sessione nuova riparte da zero (le riconnessioni interne no)
+            self?.sessionSummary = SessionSummary()
             self?.runConnect(mode: mode, gen: currentGen)
         }
     }
@@ -325,6 +329,7 @@ final class RemoteSession: ObservableObject {
             text += "Sessione: \(metricsSnapshot.connected ? "connessa" : "non connessa") · \(label.isEmpty ? "–" : label)\n"
             if !link.isEmpty { text += link + "\n" }
             text += "\n== Telemetria (HUD) ==\n" + hudLines.joined(separator: "\n") + "\n"
+            text += "\n== Riepilogo della sessione (iPhone) ==\n" + self.sessionSummary.report() + "\n"
             text += "\n== Diario della sessione (iPhone) ==\n" + self.eventSnapshot().joined(separator: "\n") + "\n"
             if let crash = CrashLog.previousReport {
                 text += "\n== Ultima chiusura inattesa dell'app ==\n" + crash + "\n"
@@ -1003,6 +1008,9 @@ final class RemoteSession: ObservableObject {
         let mbps = Double(bytesInWindow) * 8.0 / 1_000_000.0 / elapsed
         let videoDims = sampleBuilder.dimensions
         let latency = BenchSummary(latenciesInWindowMs)
+        let windowLatencies = latenciesInWindowMs
+        let windowFrames = framesInWindow
+        let pausedNow = videoPaused
         windowStart = nowMedia
         framesInWindow = 0
         bytesInWindow = 0
@@ -1042,6 +1050,44 @@ final class RemoteSession: ObservableObject {
         }
         snap.decoderDrops = drops
         snap.host = client.hostReport()
+
+        // Riepilogo della sessione per la diagnosi (dalla 1.7.1): tutta la telemetria, non solo l'ultimo istante
+        var linkName = "LAN"
+        if let conn = conn, conn.isP2p() {
+            linkName = conn.linkStats().viaRelay ? "P2P relay" : "P2P diretto"
+        }
+        var hostSample: SessionHostSample?
+        if let h = snap.host {
+            hostSample = SessionHostSample(
+                targetKbps: h.targetKbps,
+                encodeLatencyUs: h.encodeLatencyUs,
+                keyframes: h.keyframes,
+                keyframesPeriodic: h.keyframesPeriodic,
+                keyframesClient: h.keyframesClient,
+                keyframesHost: h.keyframesHost,
+                keyframesRestart: h.keyframesRestart,
+                framesSkipped: h.framesSkipped,
+                framesHeld: h.framesHeld,
+                framesEncoderBusy: h.framesEncoderBusy
+            )
+        }
+        sessionSummary.add(
+            SessionSampleInput(
+                at: Date(),
+                seconds: elapsed,
+                link: linkName,
+                videoActive: snap.connected && !pausedNow && !netProbeWatching,
+                connectionId: ObjectIdentifier(client).hashValue,
+                framesReceived: windowFrames,
+                receivedMbps: mbps,
+                latenciesMs: windowLatencies,
+                host: hostSample,
+                framesOk: counters.framesOk,
+                framesLost: counters.framesLost,
+                keyRequestsAfterLoss: counters.keyframeAfterLoss,
+                keyRequestsDecoder: counters.keyframeDecoder
+            )
+        )
         snap.audio = audioCounters
         if let hc = hostCounters {
             snap.hostTouchReceived = hc.touchStates

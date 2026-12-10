@@ -18,6 +18,7 @@ import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 
@@ -35,6 +36,12 @@ import kotlin.math.abs
  * codifica la più recente come un frame normale: nessun frame codificato si butta, quindi nessun keyframe per
  * ripartire. È lo stesso schema di scrcpy dalla 3.0 (display virtuale → texture → OpenGL → encoder), che gira anche
  * nel worker `app_process` della modalità Root.
+ *
+ * Dalla 1.7.1 si aspetta anche l'encoder: un'immagine nuova parte solo se l'encoder ne ha meno di
+ * [MAX_IN_FLIGHT] ancora in lavorazione (disegnate e non ancora uscite, vedi [onEncoded]). Con la 1.7.0 il disegno
+ * non aspettava: quando l'encoder non teneva i 60 fps (a 864×1920 nei test del 10/12 ne faceva 39) le immagini si
+ * accodavano davanti a lui e la «codifica» arrivava a 463 ms, lo stesso difetto della 1.5.0 (232 ms) che sul percorso
+ * senza GPU risolve `KEY_MAX_FPS_TO_ENCODER`. Così l'attesa resta qui, dove si tiene solo l'immagine più recente.
  *
  * Se qualcosa va storto dentro OpenGL l'errore finisce in [failure]: la sessione torna al percorso di prima.
  */
@@ -79,6 +86,8 @@ class GlFramePump(
     private var pendingIsRefresh = false
     /** L'immagine in attesa è già stata contata fra quelle trattenute. */
     private var pendingCountedHeld = false
+    /** L'immagine in attesa è già stata contata fra quelle che aspettano l'encoder. */
+    private var pendingCountedBusy = false
     private var lastDrawNs = 0L
     private var lastPtsNs = 0L
     private var retryScheduled = false
@@ -96,6 +105,17 @@ class GlFramePump(
     val framesDrawn = AtomicLong(0)
     /** Immagini arrivate dal display mentre l'encoder era trattenuto (codificate dopo, o sostituite da una più nuova). */
     val framesHeld = AtomicLong(0)
+    /** Immagini che hanno aspettato perché l'encoder era ancora occupato con le precedenti (dalla 1.7.1). */
+    val framesEncoderBusy = AtomicLong(0)
+    /** Volte in cui l'encoder non ha restituito le immagini attese entro [ENCODER_STALL_NS] e il conto è ripartito. */
+    val encoderResyncs = AtomicLong(0)
+    /** Immagini più numerose rimaste in lavorazione nell'encoder (per il log, si azzera con [takeMaxInFlight]). */
+    private val maxInFlightSeen = AtomicInteger(0)
+
+    /** Immagini disegnate e non ancora uscite dall'encoder. */
+    private val inFlight = AtomicInteger(0)
+    @Volatile
+    private var lastEncodedNs = 0L
 
     /** Superficie su cui far disegnare il display virtuale. */
     val inputSurface: Surface
@@ -137,10 +157,30 @@ class GlFramePump(
                 pending = true
                 pendingIsRefresh = true
                 pendingCountedHeld = false
+                pendingCountedBusy = false
             }
             drawWhenAllowed()
         }
     }
+
+    /**
+     * L'encoder ha restituito un frame (da chiamare dal thread che legge l'uscita dell'encoder, per ogni frame che non
+     * sia solo configurazione): libera un posto e, se un'immagine aspettava, la disegna subito. Un frame ripetuto
+     * dall'encoder da solo (`KEY_REPEAT_PREVIOUS_FRAME_AFTER`) non ha un'immagine corrispondente: il conto non scende
+     * sotto zero.
+     */
+    fun onEncoded() {
+        lastEncodedNs = System.nanoTime()
+        while (true) {
+            val n = inFlight.get()
+            if (n <= 0 || inFlight.compareAndSet(n, n - 1)) break
+        }
+        if (released) return
+        handler.post { drawWhenAllowed() }
+    }
+
+    /** Il massimo di immagini in lavorazione nell'encoder visto dall'ultima chiamata (per il log). */
+    fun takeMaxInFlight(): Int = maxInFlightSeen.getAndSet(inFlight.get())
 
     /**
      * Smette di passare immagini all'encoder (da chiamare prima di fermare l'encoder): un disegno in corso che fallisce
@@ -232,6 +272,7 @@ class GlFramePump(
             pending = true
             pendingIsRefresh = false
             pendingCountedHeld = false
+            pendingCountedBusy = false
             drawWhenAllowed()
         } catch (t: Throwable) {
             fail(t)
@@ -246,6 +287,22 @@ class GlFramePump(
         if (lastDrawNs != 0L && wait > 0) {
             retryIn(wait)
             return
+        }
+        // prima l'encoder: con troppe immagini in lavorazione la nuova aspetta qui (onEncoded la ridisegna appena si
+        // libera un posto). Se l'encoder non restituisce nulla per un po' (sospeso, o ha scartato un'immagine) il conto
+        // riparte, per non fermarsi per sempre
+        if (inFlight.get() >= MAX_IN_FLIGHT) {
+            val last = maxOf(lastEncodedNs, lastDrawNs)
+            if (now - last < ENCODER_STALL_NS) {
+                if (!pendingCountedBusy) {
+                    pendingCountedBusy = true
+                    framesEncoderBusy.incrementAndGet()
+                }
+                retryIn(BUSY_RETRY_NS)
+                return
+            }
+            inFlight.set(0)
+            encoderResyncs.incrementAndGet()
         }
         val allowed = try {
             mayEncode(!pendingCountedHeld)
@@ -309,6 +366,8 @@ class GlFramePump(
         pending = false
         pendingIsRefresh = false
         framesDrawn.incrementAndGet()
+        val n = inFlight.incrementAndGet()
+        maxInFlightSeen.accumulateAndGet(n) { a, b -> maxOf(a, b) }
     }
 
     private fun fail(t: Throwable) {
@@ -403,6 +462,15 @@ class GlFramePump(
         private const val CLOSE_TIMEOUT_MS = 1_000L
         /** Con l'encoder trattenuto si richiede il via libera ogni tanto (ns). */
         private const val HOLD_RETRY_NS = 4_000_000L
+        /**
+         * Immagini al massimo in lavorazione nell'encoder. L'encoder lavora a catena: con ~50 ms dalla cattura all'uscita
+         * a 60 fps ne ha 3 in corso. Se non tiene il passo la latenza resta al più 3 immagini invece di crescere.
+         */
+        const val MAX_IN_FLIGHT = 3
+        /** Encoder occupato: si riprova dopo questo tempo (ns), oltre al ridisegno appena esce un frame. */
+        private const val BUSY_RETRY_NS = 2_000_000L
+        /** Nessun frame dall'encoder per così tanto con immagini in lavorazione: il conto riparte (ns). */
+        private const val ENCODER_STALL_NS = 250_000_000L
         /** Istante di cattura più lontano di così da adesso: orologio diverso, si usa adesso (ns). */
         private const val CLOCK_SKEW_NS = 5_000_000_000L
         private const val STRIDE = 4 * 4

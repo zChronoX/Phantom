@@ -569,6 +569,14 @@ pub struct HostCounters {
     pub encoder_holds: u64,
     /// Frame dello schermo non codificati per questo.
     pub frames_held: u64,
+    /// Keyframe decisi dall'encoder da solo (I-frame periodici), dalla 1.7.1.
+    pub keyframes_periodic: u64,
+    /// Keyframe chiesti dal client.
+    pub keyframes_client: u64,
+    /// Keyframe chiesti dall'host stesso.
+    pub keyframes_host: u64,
+    /// Keyframe di avvio (sessione aperta, ritorno dal background o dalla prova, encoder nuovo).
+    pub keyframes_restart: u64,
 }
 
 /// Rapporto periodico dell'host per la telemetria (encoder, coda di invio, stato termico).
@@ -598,6 +606,20 @@ pub struct HostReportInfo {
     pub thermal_level: u8,
     /// Frame saltati alla sorgente perché la coda di invio era troppo piena (cumulativo).
     pub frames_skipped: u32,
+    /// Dalla 1.7.1 (quando si spedisce li mette l'host; da un host più vecchio valgono 0): keyframe decisi
+    /// dall'encoder da solo (I-frame periodici).
+    pub keyframes_periodic: u32,
+    /// Keyframe chiesti dal client.
+    pub keyframes_client: u32,
+    /// Keyframe chiesti dall'host stesso.
+    pub keyframes_host: u32,
+    /// Keyframe di avvio (sessione aperta, ritorno dal background o dalla prova, encoder nuovo).
+    pub keyframes_restart: u32,
+    /// Immagini lasciate passare perché l'encoder era ancora occupato (encoder alimentato dalla GPU, cumulativo).
+    pub frames_encoder_busy: u32,
+    /// Immagini non codificate perché la coda di invio era piena (cumulativo, dalla 1.7.1): già comprese in
+    /// `frames_skipped`.
+    pub frames_held: u32,
 }
 
 impl From<HostReportInfo> for ProtoHostReport {
@@ -615,6 +637,12 @@ impl From<HostReportInfo> for ProtoHostReport {
             keyframes: r.keyframes,
             thermal_level: r.thermal_level,
             frames_skipped: r.frames_skipped,
+            keyframes_periodic: r.keyframes_periodic,
+            keyframes_client: r.keyframes_client,
+            keyframes_host: r.keyframes_host,
+            keyframes_restart: r.keyframes_restart,
+            frames_encoder_busy: r.frames_encoder_busy,
+            frames_held: r.frames_held,
         }
     }
 }
@@ -634,6 +662,12 @@ impl From<ProtoHostReport> for HostReportInfo {
             keyframes: r.keyframes,
             thermal_level: r.thermal_level,
             frames_skipped: r.frames_skipped,
+            keyframes_periodic: r.keyframes_periodic,
+            keyframes_client: r.keyframes_client,
+            keyframes_host: r.keyframes_host,
+            keyframes_restart: r.keyframes_restart,
+            frames_encoder_busy: r.frames_encoder_busy,
+            frames_held: r.frames_held,
         }
     }
 }
@@ -659,6 +693,10 @@ pub struct ClientCounters {
     pub keyframe_requests: u64,
     /// Di cui ripetizioni, perché il keyframe atteso non era arrivato.
     pub keyframe_retries: u64,
+    /// Di cui per una perdita che la ritrasmissione non ha salvato (dalla 1.7.1).
+    pub keyframe_after_loss: u64,
+    /// Di cui chieste dall'app perché il decoder ha perso un frame (dalla 1.7.1).
+    pub keyframe_decoder: u64,
     /// Tempo di andata e ritorno recente (µs), se misurato.
     pub rtt_us: Option<u64>,
     /// Ritardo di coda stimato sul collegamento (µs), se misurabile.
@@ -916,6 +954,12 @@ impl PhantomHost {
         lock(&self.inner).host.request_keyframe();
     }
 
+    /// L'app ha creato un encoder nuovo (cambio di risoluzione, ritorno dal background, ripiego): il suo primo
+    /// keyframe si conta fra quelli di avvio (dalla 1.7.1). Non cambia nulla nell'invio.
+    pub fn note_encoder_restart(&self) {
+        lock(&self.inner).host.note_encoder_restart();
+    }
+
     /// Bitrate che l'encoder dovrebbe usare adesso (bit/s): cambia con le condizioni della rete.
     pub fn target_bitrate_bps(&self) -> u64 {
         lock(&self.inner).host.target_bitrate_bps()
@@ -951,6 +995,10 @@ impl PhantomHost {
             keyframes_sent: s.keyframes_sent,
             encoder_holds: g.host.encoder_holds().0,
             frames_held: g.host.encoder_holds().1,
+            keyframes_periodic: s.keyframes_periodic,
+            keyframes_client: s.keyframes_client,
+            keyframes_host: s.keyframes_host,
+            keyframes_restart: s.keyframes_restart,
         }
     }
 
@@ -1232,6 +1280,8 @@ impl PhantomClient {
             nacks: s.nacks,
             keyframe_requests: s.keyframe_requests,
             keyframe_retries: s.key_retries,
+            keyframe_after_loss: s.key_after_loss,
+            keyframe_decoder: s.key_decoder,
             rtt_us: g.clock.recent_rtt_us(3),
             queue_delay_us: g.queue_delay_us(now_us),
             clock_offset_us: g.clock.offset_at(now_us),

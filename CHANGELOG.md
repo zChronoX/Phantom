@@ -2,6 +2,44 @@
 
 Le note di ogni release vengono prese da qui dalla CI (sezione `## [x.y.z]` che corrisponde al tag `vx.y.z`).
 
+## [1.7.1] - 2026-12-10
+
+Correzioni dopo i test della 1.7.0 del 10/12 a casa. Sul 5G (P2P diretto) il bitrate stava fra 13 e 15 Mbit/s, il
+massimo utile per 864×1920, senza svuotamenti della coda, e i keyframe erano scesi da circa 55 a 20 al minuto. Restavano
+tre problemi: una latenza alta in LAN, un calo a 720p e i keyframe periodici. La diagnosi in più serve a verificare i
+criteri anche nel test in auto.
+
+### Latenza
+- **L'encoder non riceve più immagini di quante ne riesce a codificare**: con l'encoder alimentato dalla GPU il disegno
+  non aspettava l'encoder, e quando questo non teneva i 60 fps (a 864×1920 ne faceva 39) le immagini si accodavano
+  davanti a lui. Nella diagnosi del 10/12 in LAN la «codifica» era di 463 ms e la latenza di 495 ms. Era lo stesso
+  difetto corretto nella 1.5.1 sul percorso senza GPU. Ora un'immagine nuova parte solo se l'encoder ne ha meno di 3 in
+  lavorazione, e nell'attesa si tiene solo la più recente.
+
+### Bitrate in LAN
+- **Un taglio mentre l'encoder è trattenuto non dimezza più il bitrate**: il taglio usava la consegna degli ultimi
+  200 ms, che con l'encoder fermo o in un singhiozzo del Wi-Fi è quasi zero. Il 10/12 il bitrate è sceso da 8,8 a
+  4,4 Mbit/s mentre il collegamento ne consegnava 9,4, e la qualità è passata a 720p per 90 s. Ora conta la consegna
+  più alta fra gli ultimi 200 ms e l'ultimo secondo e mezzo.
+
+### Keyframe
+- **I-frame periodici ogni 60 s invece che ogni 10 s** quando l'intra-refresh è attivo, cioè quasi sempre: l'immagine
+  si ripulisce da sola in un secondo e le perdite si recuperano con le ritrasmissioni o con un keyframe chiesto. I
+  periodici erano 6 dei circa 20 keyframe al minuto, e ognuno è un picco di bitrate.
+- **I keyframe si contano per causa** (periodici, chiesti dall'iPhone, chiesti dal Redmi, di avvio), sia nel log del
+  Redmi (una riga al minuto) sia nel riepilogo dell'iPhone.
+
+### Diagnosi
+- **Riepilogo dell'intera sessione** nella diagnosi dell'iPhone, separato per collegamento (LAN, P2P diretto, relay) e
+  minuto per minuto. Contiene: obiettivo e bitrate ricevuto, latenza p50, p95 e p99, codifica media, frame persi o
+  buttati, immagini non codificate, keyframe per causa e la verifica dei criteri «ci siamo». Esclude il background e le
+  prove di rete. Prima c'era solo la fotografia dell'HUD nel momento della diagnosi, che dopo una prova di rete diceva
+  «0 fps».
+- Nel log del Redmi, ogni 30 s, una riga sull'encoder: fps, codifica media e massima, immagini che hanno aspettato
+  l'encoder.
+- Il rapporto dell'host porta sei campi in più: keyframe per causa, immagini trattenute e immagini in attesa
+  dell'encoder. È compatibile nei due sensi con le versioni precedenti.
+
 ## [1.7.0] - 2026-12-09
 
 Il punto di svolta deciso dopo i test della 1.6.2 e misurato con la prova di rete della 1.6.3. Il 09/12 a casa, via

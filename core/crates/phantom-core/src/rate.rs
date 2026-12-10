@@ -822,14 +822,17 @@ impl RateController {
                 if since_decrease.is_none_or(|d| d >= DECREASE_GAP_US) {
                     // con la coda a dimostrare che il collegamento è saturo, la velocità di consegna è la sua capacità:
                     // si scende a poco meno di quella (ma al massimo della metà in un colpo, se la misura fosse
-                    // sporca); senza, o per perdite pesanti, di un passo fisso
-                    // con il confronto, la velocità di consegna di tutta la finestra (quella degli ultimi 200 ms, in
-                    // un blocco della radio o a schermo fermo, è quasi zero e porterebbe il bitrate al minimo)
+                    // sporca); senza, o per perdite pesanti, di un passo fisso.
+                    // La consegna è la più alta fra quella degli ultimi 200 ms e quella di tutta la finestra del
+                    // confronto (dalla 1.7.1): con l'encoder trattenuto, o in un singhiozzo del Wi-Fi, negli ultimi
+                    // 200 ms passa poco o nulla e il taglio arrivava alla metà (test del 10/12 in LAN: da 8,8 a 4,4
+                    // Mbit/s con il collegamento che consegnava 9,4, e la qualità scesa a 720p). Con una congestione
+                    // vera le due misure coincidono, e se dura il taglio successivo arriva dopo `DECREASE_GAP_US`.
                     let rx = if v == Verdict::Congested {
-                        if self.jitter_tolerant {
-                            self.last_pace.map(|p| p.rx_bps).or(self.last_rx_rate_bps)
-                        } else {
-                            self.last_rx_rate_bps
+                        let window = self.last_pace.map(|p| p.rx_bps);
+                        match (self.last_rx_rate_bps, window) {
+                            (Some(a), Some(b)) => Some(a.max(b)),
+                            (a, b) => a.or(b),
                         }
                     } else {
                         None
@@ -1367,6 +1370,44 @@ mod tests {
             rtt_us: 60_000,
         };
         c.on_stats(f.t, &s)
+    }
+
+    /// LAN, 10/12: consegna al passo a ~9,4 Mbit/s, poi una statistica con la coda alta proprio mentre l'encoder era
+    /// trattenuto (negli ultimi 200 ms non è partito quasi nulla). Prima il taglio usava solo quei 200 ms e dimezzava
+    /// il bitrate (8,8 → 4,4, e la qualità scendeva a 720p); ora usa anche la consegna di tutta la finestra.
+    #[test]
+    fn a_lan_cut_during_a_hold_does_not_halve_the_rate() {
+        let mut c = RateController::new(RateConfig { start_bps: 8_800_000, min_bps: 3_000_000, max_bps: 32_000_000 });
+        c.phase = Phase::Steady;
+        let mut f = PacedFeeder::new();
+        for _ in 0..10 {
+            f.feed(&mut c, 20_000, 9_400_000, 9_400_000);
+        }
+        let before = c.bitrate_bps();
+        c.note_hold(f.t);
+        let v = f.feed(&mut c, 70_000, 600_000, 500_000);
+        assert_eq!(v, Verdict::Congested, "coda alta in LAN: congestione come prima");
+        assert_eq!(c.decreases(), 1);
+        assert!(
+            c.bitrate_bps() as f64 >= before as f64 * 0.75,
+            "taglio alla consegna della finestra, non alla metà: {} → {}",
+            before,
+            c.bitrate_bps()
+        );
+    }
+
+    /// LAN con una congestione vera che dura: si scende lo stesso fino alla capacità, un passo dopo l'altro.
+    #[test]
+    fn a_lasting_lan_congestion_still_reaches_the_capacity() {
+        let mut c = RateController::new(RateConfig { start_bps: 14_000_000, min_bps: 3_000_000, max_bps: 32_000_000 });
+        c.phase = Phase::Steady;
+        let mut f = PacedFeeder::new();
+        for _ in 0..30 {
+            let sent = c.bitrate_bps() * 115 / 100;
+            f.feed(&mut c, 90_000, sent, sent.min(6_000_000));
+        }
+        assert!(c.bitrate_bps() <= 6_000_000, "scende sotto la capacità di 6 Mbit/s: {}", c.bitrate_bps());
+        assert!(c.bitrate_bps() >= 3_500_000, "ma non al minimo: {}", c.bitrate_bps());
     }
 
     #[test]

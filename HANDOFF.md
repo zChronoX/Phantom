@@ -1,9 +1,50 @@
 # Handoff
 
 Scritto: 2026-11-20; aggiornato il 2026-11-24 con la **v1.5.0** (frammenti che seguono la MTU, stalli assorbiti dalla coda, qualità stabile con backoff delle risalite, parità adattiva, ritorno in LAN, diagnosi in un tocco, HUD compatta, silenzio e video in pausa in background, avvio automatico dell'host, limiti di QP, README). Roadmap completa nel documento di progetto «claude/PHANTOM-HANDOFF-ROADMAP.md».
-Branch: main - base `03a0298` (v1.6.3, commit e tag dell'utente) + v1.7.0 consegnata come diff (vedi «Uncommitted changes»). I commit li fa l'utente: si consegna un `.diff` e un messaggio di commit, niente `format-patch`.
+Branch: main - base `d339a7a` (v1.7.0 `db66dec` + correzione della CI in debug, commit e tag dell'utente) + v1.7.1 consegnata come diff (vedi «Uncommitted changes»). I commit li fa l'utente: si consegna un `.diff` e un messaggio di commit, niente `format-patch`.
 Cartella sul PC: `C:\Users\Giovanni\Documents\Progetti personali\Phantom\Phantom` (spostata dall'utente).
 Archivio locale: `archive/f0-avsamplebuffer` - commit 04361a0
+
+## Esito dei test 1.7.0 (10/12, a casa) e risposta della 1.7.1 (10/12)
+
+Due diagnosi del 10/12, entrambe a casa e con la prova di rete: LAN la mattina, P2P diretto con l'iPhone su 5G la
+sera. Niente auto, niente CarPlay. Impressione dell'utente: LAN istantanea e molto fluida, 5G «molto più fluido di
+prima», nessun tocco perso.
+- **GPU**: partita in entrambe («Encoder alimentato dalla GPU…»), nessun ripiego, nessun errore EGL.
+- **5G (6,5 min di video)**: bitrate mediano 14,8 Mbit/s (il tetto utile di 864×1920@60), minimo 8,1; 0 svuotamenti;
+  10 tagli lievi; encoder trattenuto 221 volte, 961 immagini non codificate (4,1%: sono tutti i «saltati» dell'HUD,
+  nessun frame buttato). Keyframe ~20/min (1.6.3: ~55). Prova: 21,7 Mbit/s, 0,56% persi, nessun blocco.
+- **LAN (11 min)**: bitrate mediano 14,6, ma un taglio da 8,8 a 4,4 Mbit/s (720p per 90 s) mentre il collegamento
+  consegnava 9,4: il taglio di `apply` usava `last_rx_rate_bps`, la consegna degli ultimi 200 ms, quasi zero con
+  l'encoder trattenuto. **HUD dopo la prova: codifica 463 ms, latenza 495 ms, encoder 39 fps**: con la GPU
+  `KEY_MAX_FPS_TO_ENCODER` è tolto e `GlFramePump` non aspettava l'encoder, quindi le immagini si accodavano davanti a
+  lui (stesso sintomo della 1.5.0).
+- Keyframe ~17–20/min anche in LAN: 6/min sono gli I-frame periodici (ogni 10 s), il resto la diagnosi non lo separava.
+- La fotografia dell'HUD nella diagnosi è presa dopo la prova di rete, con l'encoder appena ripartito: inutile per i
+  criteri.
+- Banco sulla traccia del 5G del 10/12: obiettivo medio 14,6 Mbit/s, come il telefono (14,8). È la prima volta che
+  banco e realtà coincidono sul bitrate; sui keyframe no (banco 2/min, telefono ~20/min: il banco non ha gli I-frame
+  periodici né le perdite del decoder dell'iPhone).
+
+Risposta (**v1.7.1**):
+- `GlFramePump`: un'immagine nuova parte solo con meno di `MAX_IN_FLIGHT` = 3 immagini in lavorazione nell'encoder
+  (`onEncoded` chiamato dal ciclo di uscita dell'encoder; scadenza di sicurezza 250 ms); contatori
+  `framesEncoderBusy`/`encoderResyncs`; riga «Encoder (ultimi 30 s): … fps, codifica media … ms (massima …), immagini in
+  attesa dell'encoder …, al massimo N in lavorazione».
+- `rate.rs` (LAN e relay): il taglio per congestione usa la consegna più alta fra gli ultimi 200 ms e la finestra del
+  confronto (1,5 s). Test `a_lan_cut_during_a_hold_does_not_halve_the_rate` (senza la correzione: 8,8 → 4,4) e
+  `a_lasting_lan_congestion_still_reaches_the_capacity`. Banco invariato (Wi-Fi 15,0, LAN stretta 9,4, relay 1,8).
+- `VideoEncoder`: I-frame periodici ogni 60 s con l'intra-refresh (`KEYFRAME_INTERVAL_WITH_REFRESH_SEC`), 10 s senza.
+- Keyframe per causa: `Host` tiene `key_cause` (avvio, client, host) accanto a `keyframe_wanted`; un keyframe senza
+  richiesta in sospeso è «periodico». `Host::note_encoder_restart` (FFI `note_encoder_restart`, chiamata da Kotlin per
+  ogni encoder nuovo). Contatori in `HostStats`/`HostCounters`; riga al minuto «Keyframe (ultimo minuto): …». Il client
+  conta le proprie richieste per motivo (`key_after_loss`, `key_decoder`).
+- `HostReport` (proto): sei campi in coda (`keyframes_periodic/client/host/restart`, `frames_encoder_busy`,
+  `frames_held`), compatibile nei due sensi (test aggiornato).
+- iPhone: `SessionSummary.swift` (solo Foundation, test in `ios/Tests/SessionSummaryTests.swift` dentro
+  `run-tests.sh`) alimentato da `refreshSessionAndMetrics`; nella diagnosi la sezione «== Riepilogo della sessione
+  (iPhone) ==» per collegamento e minuto per minuto, con la verifica dei criteri sui collegamenti P2P. Il criterio dei
+  keyframe conta quelli dovuti alla rete (chiesti dall'iPhone o dall'host), non i periodici né quelli di avvio.
 
 ## Esito dei test 1.6.3 (09/12, a casa) e risposta della 1.7.0 (09/12)
 
@@ -558,6 +599,12 @@ Atteso: cinque blocchi, ognuno con «Tutti i test superati» (l'ultimo è
 «sessione (apertura e chiusura)»).
 
 ## Uncommitted changes
+
+**v1.7.1** (base: commit `d339a7a` = v1.7.0 + correzione della CI in debug). Consegnata come `phantom-v1.7.1.diff` +
+messaggio di commit. Verifiche nel container: fmt, clippy `-D warnings`, doc, `cargo test --workspace` **in release e
+in debug** (la CI fa entrambi), binding Kotlin e Swift rigenerati, `kotlinc` di `main` + test e 34 test JVM, Swift senza
+errori di sintassi (tree-sitter). Il test Swift nuovo (`SessionSummaryTests`) e la compilazione di `SessionSummary.swift`
+li verifica solo la CI `ios.yml`: nel container non c'è `swiftc`.
 
 **v1.7.0** (base: commit `03a0298` = v1.6.3). Consegnata come `phantom-v1.7.0.diff` + messaggio di commit, preparata nel
 container. Verifiche: suite completa del core (test nuovi: `encoder_gate`, `rate::tests` per il P2P,
