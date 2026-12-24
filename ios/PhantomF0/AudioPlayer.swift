@@ -37,6 +37,9 @@ final class AudioStreamPlayer {
     private var lastFlushEventUs: UInt64 = 0
     private var automaticFlushes = 0
 
+    /// Collegamento fuori casa (P2P): il buffer anti-jitter parte con più margine (dalla 1.7.2). Solo dalla coda audio.
+    private var mobileLink = false
+
     /// Avvisi per il diario della sessione (uscita audio, svuotamenti automatici). Si imposta prima di `start()`.
     var onEvent: ((String) -> Void)?
 
@@ -79,9 +82,10 @@ final class AudioStreamPlayer {
         if let o = routeObserver { NotificationCenter.default.removeObserver(o) }
     }
 
-    func start() {
+    func start(mobileLink: Bool = false) {
         queue.async { [weak self] in
             guard let self = self, !self.active else { return }
+            self.mobileLink = mobileLink
             self.active = true
             self.formatDescription = nil
             self.lastAsc = Data()
@@ -220,7 +224,9 @@ final class AudioStreamPlayer {
         if let existing = jitter {
             buffer = existing
         } else {
-            buffer = AudioJitterBuffer(sampleRate: lastSampleRate)
+            buffer = mobileLink
+                ? AudioJitterBuffer.newMobile(sampleRate: lastSampleRate)
+                : AudioJitterBuffer(sampleRate: lastSampleRate)
             jitter = buffer
         }
         buffer.push(nowUs: Self.nowUs(), captureTsUs: frame.captureTsUs, data: frame.data)

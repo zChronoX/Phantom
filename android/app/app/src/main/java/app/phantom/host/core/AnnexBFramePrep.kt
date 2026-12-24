@@ -191,6 +191,21 @@ object HostFormatHelpers {
     }
 
     /**
+     * L'IPv4 sulla rete di casa da comunicare all'iPhone (dalla 1.7.2), come numero (192.168.1.8 → 0xC0A80108); 0 se il
+     * telefono non è su Wi-Fi o Ethernet: l'indirizzo della rete cellulare o di una VPN non serve a ritrovarlo in LAN.
+     */
+    fun lanIpv4ForClient(candidates: List<Pair<String, String>>): Long {
+        val home = candidates.filter { (iface, ip) ->
+            val n = iface.lowercase()
+            (n.startsWith("wlan") || n.startsWith("eth") || n.startsWith("en") || n.startsWith("br")) &&
+                !ip.startsWith("169.254.")
+        }
+        val parts = selectPreferredLanIpv4(home).split('.').map { it.toLongOrNull() ?: return 0L }
+        if (parts.size != 4 || parts.any { it !in 0L..255L }) return 0L
+        return parts.fold(0L) { acc, p -> (acc shl 8) or p }
+    }
+
+    /**
      * Rileva un eventuale IPv4 VPN/remoto (es. Tailscale `100.64.0.0/10` o WireGuard `tun*`/`wg*`/`tailscale*`)
      * così l'iPhone può raggiungere il telefono da remoto in 5G/4G senza configurazione manuale.
      */

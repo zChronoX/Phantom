@@ -3,6 +3,7 @@ package app.phantom.host.stream
 import android.os.Process
 import android.os.SystemClock
 import android.view.Surface
+import app.phantom.host.HostForegroundService
 import app.phantom.host.core.AdaptiveQuality
 import app.phantom.host.core.BitratePlan
 import app.phantom.host.core.HostFormatHelpers
@@ -88,6 +89,9 @@ class PhantomHostSession(
     private val onClientDisconnected: () -> Unit = {},
 ) {
     private val logSink: (String) -> Unit = onLog
+    /** Porta QUIC in LAN, per l'iPhone (0 finché l'endpoint non è pronto). */
+    @Volatile
+    private var lanPort = 0
     private val recentLog = ArrayDeque<String>()
 
     /**
@@ -231,6 +235,7 @@ class PhantomHostSession(
             endpoint = lanEp
             val localPort = lanEp.localAddr().substringAfterLast(':').toIntOrNull() ?: config.port
             val certHex = HostFormatHelpers.toHex(lanEp.certificateDer())
+            lanPort = localPort
             onReady(localPort, certHex)
             onLog("Endpoint QUIC LAN pronto sulla porta $localPort")
 
@@ -607,7 +612,7 @@ class PhantomHostSession(
                 for (reply in replies) {
                     sendCounted(reply)
                 }
-                if (phantomHost.wantsKeyframe(nowUs.toULong())) {
+                if (phantomHost.takeKeyframeRequest(nowUs.toULong())) {
                     requestKeyFrameNow()
                 }
                 if (!negotiatedOnce.get() && phantomHost.negotiated() != null) {
@@ -772,6 +777,9 @@ class PhantomHostSession(
                     var loggedResyncs = 0L
                     var lastKeyLogMs = lastBitrateCheckMs
                     var loggedKeys = longArrayOf(0L, 0L, 0L, 0L)
+                    // indirizzo in LAN per l'iPhone, riletto ogni 10 s (dalla 1.7.2)
+                    var lanIpv4 = 0L
+                    var lastLanCheckMs = lastBitrateCheckMs - 10_000L
                     var loggedFecGroup = -1
                     while (running.get() && clientActive.get() && !conn.isClosed() && !phantomHost.isClosed()) {
                         val nowMs = SystemClock.elapsedRealtime()
@@ -829,7 +837,7 @@ class PhantomHostSession(
                                 },
                             )
                         }
-                        if (phantomHost.wantsKeyframe(nowUs.toULong())) {
+                        if (phantomHost.takeKeyframeRequest(nowUs.toULong())) {
                             requestKeyFrameNow()
                         }
                         // OpenGL rotto a metà sessione: si torna al percorso senza GPU (encoder e display nuovi)
@@ -946,6 +954,14 @@ class PhantomHostSession(
                             } catch (_: Throwable) {
                                 0L
                             }
+                            if (nowMs - lastLanCheckMs >= 10_000L) {
+                                lastLanCheckMs = nowMs
+                                lanIpv4 = try {
+                                    HostFormatHelpers.lanIpv4ForClient(HostForegroundService.collectActiveIpv4Interfaces())
+                                } catch (_: Throwable) {
+                                    0L
+                                }
+                            }
                             val thermal = when (policy.level) {
                                 ThermalLevel.NORMAL -> 0
                                 ThermalLevel.WARM -> 1
@@ -977,6 +993,9 @@ class PhantomHostSession(
                                 // le immagini trattenute da sole: l'iPhone le separa dai frame buttati
                                 framesHeld = phantomHost.counters().framesHeld.toLong()
                                     .coerceIn(0L, UInt.MAX_VALUE.toLong()).toUInt(),
+                                // l'indirizzo in LAN di adesso: il router può averlo cambiato dall'associazione (dalla 1.7.2)
+                                lanIpv4 = lanIpv4.toUInt(),
+                                lanPort = lanPort.coerceIn(0, 65_535).toUShort(),
                             )
                             phantomHost.hostReport(info)?.let { sendCounted(it) }
                         }
@@ -1004,7 +1023,8 @@ class PhantomHostSession(
                             if (frames > 0) {
                                 val gpuText = if (p != null) {
                                     " · immagini in attesa dell'encoder ${(busy - loggedBusy).coerceAtLeast(0L)}, " +
-                                        "al massimo ${p.takeMaxInFlight()} in lavorazione" +
+                                        "al massimo ${p.takeMaxInFlight()} in lavorazione (ora fino a ${p.depth}), " +
+                                        "attesa media prima dell'encoder ${p.takeWaitMs()} ms" +
                                         (if (resyncs > loggedResyncs) ", conto ripartito ${resyncs - loggedResyncs} volte" else "")
                                 } else {
                                     ""
@@ -1203,19 +1223,21 @@ class PhantomHostSession(
                     }
                     if (pump != null && firstGpuPass) {
                         firstGpuPass = false
-                        onLog("Encoder alimentato dalla GPU: lo schermo si codifica solo quando la rete può portarlo (niente keyframe dopo i blocchi)")
+                        onLog(
+                            "Encoder alimentato dalla GPU: lo schermo si codifica solo quando la rete può portarlo (niente keyframe dopo i blocchi)" +
+                                if (pump?.highPriority == true) " · priorità alta sulla GPU" else " · priorità normale sulla GPU",
+                        )
                     }
                     currentPump = pump
                     pumpRef.set(pump)
                     val cap = captureFactory.attachSurface(pump?.inputSurface ?: enc.inputSurface, enc.actualWidth, enc.actualHeight, curSrcW, curSrcH)
                     currentCapture = cap
                     // il primo frame di un encoder nuovo è un keyframe: si conta fra quelli di avvio, non fra i periodici
-                    phantomHost.noteEncoderRestart()
+                    // e non lo si chiede: arriva da solo, e chiederlo ne produceva un secondo subito dopo (dalla 1.7.2)
+                    phantomHost.noteEncoderRestart((SystemClock.elapsedRealtimeNanos() / 1_000L).toULong())
                     if (videoPaused.get()) {
                         // encoder nuovo (es. rotazione) mentre l'iPhone è in background: resta sospeso anche lui
                         enc.setSuspended(true)
-                    } else {
-                        enc.requestKeyFrame()
                     }
 
                     enc.drainLoop(

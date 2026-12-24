@@ -719,20 +719,73 @@ fn cellular_dec(seconds: u64) -> Scenario {
     }
 }
 
+/// 5G in auto (test della 1.7.1, 11–23/12): il ritardo sale da solo di 120–300 ms per qualche secondo (cambi di cella,
+/// attese dello scheduler) su andata, ritorno o entrambi, mentre la banda resta e la consegna è al passo. Il controllo
+/// lo scambiava per una coda nostra: metà dei tagli dei log aveva «consegnato ≥ 97%», fino a sotto 3 Mbit/s.
+fn cellular_drive(seconds: u64) -> Scenario {
+    let base = cellular_dec(seconds);
+    let link = LinkConfig { bandwidth_bps: Some(20_000_000), loss: 0.003, ..base.link.clone() };
+    let back = LinkConfig { jitter_us: 20_000, ..base.back.clone() };
+    let mut rng = Rng::new(0xCA_12);
+    let (mut events, mut back_events) = (Vec::new(), Vec::new());
+    let mut t = 3_000_000u64;
+    while t < seconds * 1_000_000 {
+        let extra = 120_000 + rng.up_to(180_000);
+        let dur = 2_000_000 + rng.up_to(5_000_000);
+        let which = rng.up_to(3);
+        for (at, e) in [(t, extra), (t + dur, 0)] {
+            if which != 1 {
+                events.push((at, LinkConfig { base_delay_us: link.base_delay_us + e, ..link.clone() }));
+            }
+            if which != 0 {
+                back_events.push((at, LinkConfig { base_delay_us: back.base_delay_us + e, ..back.clone() }));
+            }
+        }
+        t += dur + 2_000_000 + rng.up_to(5_000_000);
+    }
+    Scenario {
+        name: "5G in auto, ritardo che sale da solo",
+        link,
+        back,
+        events,
+        back_events,
+        phone_content: false,
+        ..base
+    }
+}
+
 /// Collegamento misurato da una prova di rete (dalla 1.6.3): l'andata segue la traccia intervallo per intervallo
 /// (blocchi compresi), il ritorno ha metà del RTT minimo misurato e il jitter tipico dell'uplink del 5G. Il contenuto è
 /// quello di un telefono (schermo a tratti fermo).
 fn from_trace(trace: &DeliveryTrace, seconds: u64) -> Scenario {
     let half_rtt = u64::from(trace.min_rtt_ms().unwrap_or(50)) * 1000 / 2;
+    // Prova che chiedeva più della banda (13 e 14/12 in movimento: ritardo in più di oltre un secondo): le perdite sono la
+    // coda della rete mobile che trabocca per la prova stessa, non perdite del collegamento. Dove il ritardo è alto non si
+    // ripetono come casuali: nel banco la coda, profonda quanto quella misurata, trabocca da sola se la si riempie.
+    let mut delays: Vec<u32> = trace.buckets.iter().filter_map(|b| b.extra_delay_ms).collect();
+    delays.sort_unstable();
+    let deep_ms = delays.get(delays.len() / 2).copied().unwrap_or(0);
+    let saturated = deep_ms >= SATURATED_MS;
+    let mut loss_ppm = trace.loss_ppm();
+    if saturated {
+        let mut last = 0;
+        for (l, b) in loss_ppm.iter_mut().zip(&trace.buckets) {
+            last = b.extra_delay_ms.unwrap_or(last);
+            if last >= SATURATED_MS {
+                *l = 0;
+            }
+        }
+    }
+    let deep_bytes = (trace.mean_bps() / 8.0 * f64::from(deep_ms) / 1000.0) as usize;
     let link = LinkConfig {
         base_delay_us: half_rtt,
-        queue_bytes: 768 * 1024,
+        queue_bytes: if saturated { deep_bytes.max(64 * 1024) } else { 768 * 1024 },
         opportunities: Some(std::sync::Arc::new(DeliveryOpportunities {
             bucket_us: trace.bucket_us,
             packet_bytes: trace.packet_bytes,
             packets: trace.buckets.iter().map(|b| b.arrived).collect(),
             // dalla 1.7.0 anche le perdite misurate (prima la traccia nel banco non perdeva nulla)
-            loss_ppm: trace.loss_ppm(),
+            loss_ppm,
         })),
         ..LinkConfig::ideal()
     };
@@ -777,6 +830,9 @@ fn from_trace(trace: &DeliveryTrace, seconds: u64) -> Scenario {
         gated: true,
     }
 }
+
+/// Ritardo in più (mediana, ms) oltre il quale la prova di rete ha riempito la coda del collegamento.
+const SATURATED_MS: u32 = 300;
 
 /// Scenario dalla prova di rete contenuta nel file indicato da `PHANTOM_TRACE` (una diagnosi dell'iPhone).
 fn trace_from_env(seconds: u64) -> Option<Scenario> {
@@ -841,8 +897,16 @@ fn transport_report() {
         report(sc.name, &average(&sc, 1..4));
         report("traccia registrata, encoder non trattenuto", &average(&Scenario { gated: false, ..sc }, 1..4));
     }
+    // `PHANTOM_ONLY`: per tarare, solo la traccia e i 5G
+    if std::env::var_os("PHANTOM_ONLY").is_some() {
+        for sc in [cellular_dec(120), cellular_drive(120), cellular(90), cellular_lossy(90)] {
+            report(sc.name, &average(&sc, 1..4));
+        }
+        return;
+    }
     for sc in [
         cellular_dec(120),
+        cellular_drive(120),
         cellular(90),
         cellular_with_pauses(100),
         cellular_lossy(90),
@@ -874,6 +938,7 @@ fn transport_timeline() {
         Ok("5g-perdite") => cellular_lossy(40),
         Ok("casa-p2p") => home_p2p(40),
         Ok("5g-reale") => cellular_dec(60),
+        Ok("5g-auto") => cellular_drive(60),
         Ok("traccia") => trace_from_env(120).expect("PHANTOM_TRACE: file di diagnosi con la prova di rete"),
         Ok("wifi") => home_wifi(40),
         Ok("wifi-vecchio") => Scenario { gated: false, ..home_wifi(40) },
@@ -904,6 +969,16 @@ fn resume_on_cellular_shows_video_within_a_second() {
 }
 
 /// Relay lento: niente ritrasmissioni di frammenti solo in ritardo (erano il 65% dei pacchetti) e video quasi mai fermo.
+/// 5G in auto: il ritardo sale da solo e il collegamento da 20 Mbit/s porta tutto. Con la 1.7.1 il bitrate si fermava a
+/// 3,0 Mbit/s (nei log veri 2,5–2,9).
+#[test]
+fn a_delay_that_rises_by_itself_does_not_strangle_the_rate() {
+    let o = average(&cellular_drive(60), 1..3);
+    report("5G in auto", &o);
+    assert!(o.avg_target_bps > 7_000_000.0, "bitrate {:.1}", o.avg_target_bps / 1e6);
+    assert!(o.skipped_share < 0.05, "non codificati {:.1}%", o.skipped_share * 100.0);
+}
+
 #[test]
 fn slow_relay_does_not_retransmit_what_is_only_late() {
     let o = average(&slow_relay(40), 1..3);

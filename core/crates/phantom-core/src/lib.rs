@@ -45,6 +45,11 @@ const MAX_PENDING_CONTROLS: usize = 16;
 /// uno svuotamento e portava il bitrate al minimo per minuti. All'apertura della sessione no: su un collegamento lento
 /// (relay) senza tagli il video restava fermo per secondi (banco `e2e_transport`).
 pub const RAMP_GRACE_US: u64 = 3_000_000;
+/// Un keyframe chiesto all'encoder si chiede di nuovo solo se non è uscito entro questo tempo (µs): l'encoder ne impiega
+/// 50–130 ms, fino a 600 quando è in affanno.
+pub const KEY_REASK_US: u64 = 700_000;
+/// Un encoder nuovo comincia da solo con un keyframe: lo si chiede solo se non è uscito entro questo tempo (µs).
+pub const KEY_RESTART_WAIT_US: u64 = 1_200_000;
 /// Con `forgiving`, uno svuotamento isolato (nessun altro da questo tempo) non abbassa il bitrate (µs): su 5G un blocco
 /// della radio di mezzo secondo è normale e non dice nulla sulla banda; due ravvicinati sì.
 pub const DRAIN_FORGIVE_US: u64 = 20_000_000;
@@ -307,6 +312,13 @@ pub struct Host {
     keyframe_wanted: bool,
     /// Perché si aspetta il keyframe (vale solo con `keyframe_wanted`).
     key_cause: KeyCause,
+    /// Prima di questo istante la richiesta in sospeso non si ripete all'encoder ([`Host::take_keyframe_request`]).
+    key_ask_after_us: Option<u64>,
+    /// Istante più recente visto dall'host e istante di invio dell'ultimo keyframe, stimato per difetto.
+    last_now_us: u64,
+    key_sent_us: Option<u64>,
+    /// RTT dell'ultima statistica del client (µs, 0 = ignoto).
+    client_rtt_us: u32,
     last_key_ts_us: Option<u64>,
     /// Ultimo stato del tocco ricevuto (stato completo): numero di sequenza, istante sul client, dita.
     pub last_touch: Option<(u32, u64, Vec<Finger>)>,
@@ -384,6 +396,10 @@ impl Host {
             seq: 0,
             keyframe_wanted: true,
             key_cause: KeyCause::Restart,
+            key_ask_after_us: None,
+            last_now_us: 0,
+            key_sent_us: None,
+            client_rtt_us: 0,
             last_key_ts_us: None,
             last_touch: None,
             last_touch_seq: None,
@@ -538,6 +554,23 @@ impl Host {
             && self.last_key_ts_us.is_none_or(|t| now_us.saturating_sub(t) >= self.cfg.min_keyframe_gap_us)
     }
 
+    /// Come [`Host::wants_keyframe`], ma da usare per chiedere davvero il keyframe all'encoder: `true` una volta sola
+    /// per richiesta, e di nuovo solo se dopo [`KEY_REASK_US`] il keyframe non è ancora uscito.
+    ///
+    /// L'encoder impiega 50–130 ms a restituire il keyframe e in quel tempo l'app interrogava `wants_keyframe` a ogni
+    /// datagramma in arrivo: l'ultima ripetizione restava in sospeso nell'encoder e produceva un secondo keyframe
+    /// subito dopo il primo. Nei log della 1.7.1 (11–23/12) ogni richiesta ne costava due.
+    pub fn take_keyframe_request(&mut self, now_us: u64) -> bool {
+        // chi spedisce passa l'istante di cattura, un po' indietro
+        self.last_now_us = self.last_now_us.max(now_us);
+        let now_us = self.last_now_us;
+        if !self.wants_keyframe(now_us) || self.key_ask_after_us.is_some_and(|t| now_us < t) {
+            return false;
+        }
+        self.key_ask_after_us = Some(now_us.saturating_add(KEY_REASK_US));
+        true
+    }
+
     /// Prepara il rapporto periodico per la telemetria del client (circa una volta al secondo). Il conteggio dei
     /// keyframe lo mette l'host; il resto lo misura l'app. `None` se la sessione non è aperta o il client non sa
     /// leggere il rapporto (app più vecchia).
@@ -568,10 +601,12 @@ impl Host {
     }
 
     /// L'app ha creato un encoder nuovo (cambio di risoluzione, ritorno dal background): il suo primo frame è un
-    /// keyframe, che si conta fra quelli di avvio e non fra i periodici. Non cambia nulla nell'invio.
-    pub fn note_encoder_restart(&mut self) {
+    /// keyframe, che si conta fra quelli di avvio e non fra i periodici. Dato che arriva da solo, non lo si chiede
+    /// ([`Host::take_keyframe_request`]) se non dopo [`KEY_RESTART_WAIT_US`]: chiederlo ne produceva due di fila.
+    pub fn note_encoder_restart(&mut self, now_us: u64) {
         if self.negotiated.is_some() && self.closed.is_none() {
             self.want_keyframe(KeyCause::Restart);
+            self.key_ask_after_us = Some(now_us.saturating_add(KEY_RESTART_WAIT_US));
         }
     }
 
@@ -580,7 +615,19 @@ impl Host {
         if !(self.keyframe_wanted && self.key_cause == KeyCause::Restart) {
             self.key_cause = cause;
         }
+        if !self.keyframe_wanted {
+            self.key_ask_after_us = None;
+        }
         self.keyframe_wanted = true;
+    }
+
+    /// Una richiesta di keyframe arrivata adesso è partita dal client prima che l'ultimo keyframe spedito potesse
+    /// raggiungerlo (è passato meno di un giro di rete): quel keyframe la soddisfa già. Se andasse perso, il client
+    /// la ripete da solo.
+    fn key_already_on_its_way(&self, now_us: u64) -> bool {
+        // tre quarti dell'RTT: la misura dei ping comprende le code, meglio rispondere una volta di troppo
+        let trip = u64::from(self.client_rtt_us) * 3 / 4;
+        self.key_sent_us.is_some_and(|t| now_us.saturating_sub(t) < trip.min(KEY_REASK_US))
     }
 
     /// Spedisce un frame già codificato: restituisce i datagrammi da mandare al client. `key` dice cosa ha prodotto
@@ -603,7 +650,9 @@ impl Host {
             };
             *counter += 1;
             self.keyframe_wanted = false;
+            self.key_ask_after_us = None;
             self.last_key_ts_us = Some(capture_ts_us);
+            self.key_sent_us = Some(self.last_now_us.max(capture_ts_us));
             self.stats.keyframes_sent += 1;
         }
         let f = EncodedFrame { frame_id, codec: self.cfg.codec, key, config: key, capture_ts_us, data };
@@ -724,7 +773,9 @@ impl Host {
     fn restart_video(&mut self, now_us: u64) {
         // il client ha buttato il decoder: si riparte da un keyframe nuovo, senza aspettare il distanziamento
         self.want_keyframe(KeyCause::Restart);
+        self.key_ask_after_us = None;
         self.last_key_ts_us = None;
+        self.key_sent_us = None;
         self.ramp_until_us = Some(now_us.saturating_add(RAMP_GRACE_US));
         self.resume_started_us = Some(now_us);
     }
@@ -1041,6 +1092,7 @@ impl Host {
     /// Elabora un datagramma ricevuto dal client; `now_us` è l'istante di arrivo sull'orologio dell'host. Restituisce
     /// le risposte da rimandare al client.
     pub fn on_datagram(&mut self, now_us: u64, bytes: &[u8]) -> Vec<Vec<u8>> {
+        self.last_now_us = self.last_now_us.max(now_us);
         if self.closed.is_some() {
             return Vec::new();
         }
@@ -1094,6 +1146,7 @@ impl Host {
                 self.rate.note_sent(now_us, self.video.payload_sent);
             }
             Message::Stats(s) => {
+                self.client_rtt_us = s.rtt_us;
                 // in pausa e subito dopo il ritorno il giudizio sarebbe falsato: si osserva soltanto
                 let quiet =
                     self.video_paused_until_us.is_some() || self.in_ramp(now_us) || self.net_probe_active(now_us);
@@ -1108,7 +1161,9 @@ impl Host {
                 }
             }
             Message::KeyframeRequest { .. } => {
-                self.want_keyframe(KeyCause::Client);
+                if !self.key_already_on_its_way(now_us) {
+                    self.want_keyframe(KeyCause::Client);
+                }
                 self.stats.keyframe_requests += 1;
             }
             Message::Touch { state_seq, t_client_us, fingers } => {
@@ -2262,6 +2317,56 @@ mod resync {
         assert!(host.wants_keyframe(cfg.min_keyframe_gap_us), "dopo la distanza minima sì");
     }
 
+    /// Una richiesta, un keyframe: l'app interroga l'host a ogni datagramma, ma all'encoder si chiede una volta sola.
+    /// Si ripete solo se il keyframe non esce.
+    #[test]
+    fn a_keyframe_is_asked_to_the_encoder_only_once() {
+        let cfg = SessionConfig::default();
+        let (mut host, mut client) = open(&cfg);
+        assert!(host.take_keyframe_request(1_000), "apertura");
+        assert!((2..100).all(|ms| !host.take_keyframe_request(ms * 1_000)), "mentre l'encoder lavora non si ripete");
+        assert_eq!(deliver(&mut host, &mut client, 100_000, 0, true), 1);
+
+        let req = client.request_keyframe(5_000_000).expect("richiesta");
+        host.on_datagram(5_000_000, &req);
+        let asked = (0..200u64).filter(|ms| host.take_keyframe_request(5_000_000 + ms * 1_000)).count();
+        assert_eq!(asked, 1, "200 interrogazioni in 200 ms, una richiesta");
+        assert!(host.wants_keyframe(5_200_000), "lo si aspetta ancora");
+        assert!(host.take_keyframe_request(5_000_000 + KEY_REASK_US), "non è uscito: si richiede");
+        assert_eq!(deliver(&mut host, &mut client, 5_750_000, 1, true), 1);
+        assert!(!host.take_keyframe_request(9_000_000), "uscito: finito");
+        assert_eq!((host.stats().keyframes_client, host.stats().keyframes_periodic), (1, 0));
+    }
+
+    /// Un encoder nuovo comincia da un keyframe da solo: non lo si chiede, salvo che non arrivi.
+    #[test]
+    fn a_new_encoder_is_not_asked_for_its_first_keyframe() {
+        let cfg = SessionConfig::default();
+        let (mut host, _client) = open(&cfg);
+        host.note_encoder_restart(1_000_000);
+        assert!(!host.take_keyframe_request(1_001_000));
+        // una richiesta nel frattempo la soddisfa il keyframe d'avvio
+        host.request_keyframe();
+        assert!(!host.take_keyframe_request(1_500_000));
+        assert!(host.take_keyframe_request(1_000_000 + KEY_RESTART_WAIT_US), "non è arrivato: si chiede");
+    }
+
+    /// Richiesta partita dal client prima che il keyframe appena spedito potesse arrivargli: è già soddisfatta.
+    #[test]
+    fn a_request_that_crossed_the_keyframe_is_already_answered() {
+        let cfg = SessionConfig::default();
+        let (mut host, mut client) = open(&cfg);
+        host.client_rtt_us = 200_000;
+        host.last_now_us = 10_000_000;
+        host.send_frame(0, true, 9_900_000, &[0; 100]);
+        let req = client.request_keyframe(1_000_000).expect("richiesta");
+        host.on_datagram(10_100_000, &req);
+        assert!(!host.wants_keyframe(11_000_000), "a 100 ms dall'invio, con 200 di RTT: si è incrociata");
+        let req = client.request_keyframe(2_000_000).expect("seconda richiesta");
+        host.on_datagram(10_400_000, &req);
+        assert!(host.wants_keyframe(11_000_000), "dopo un giro intero è una richiesta vera");
+    }
+
     /// Dalla 1.7.1 i keyframe si contano per causa: avvio, richiesta del client, richiesta dell'host, encoder da solo.
     #[test]
     fn keyframes_are_counted_by_cause() {
@@ -2281,7 +2386,7 @@ mod resync {
         host.send_frame(4, true, 20_000_000, &[0; 100]);
         // encoder nuovo: il suo primo frame è di avvio, anche con una richiesta del client in sospeso
         host.on_datagram(20_100_000, &client.request_keyframe(30_000_000).expect("seconda richiesta"));
-        host.note_encoder_restart();
+        host.note_encoder_restart(30_050_000);
         host.send_frame(5, true, 30_100_000, &[0; 100]);
         let s = host.stats();
         assert_eq!(

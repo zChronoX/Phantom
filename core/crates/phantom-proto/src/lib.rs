@@ -534,6 +534,11 @@ pub struct HostReport {
     /// Immagini dello schermo non codificate perché la coda di invio era piena (encoder trattenuto, cumulativo): sono
     /// già comprese in `frames_skipped`, che per le app più vecchie le conta insieme ai frame buttati.
     pub frames_held: u32,
+    /// Indirizzo IPv4 dell'host sulla rete di casa in questo momento (Wi-Fi o Ethernet), dalla 1.7.2; 0 = nessuno. Il
+    /// router può cambiarlo: il client aggiorna quello salvato e da P2P ritrova la LAN.
+    pub lan_ipv4: u32,
+    /// Porta QUIC dell'host in LAN (0 = ignota).
+    pub lan_port: u16,
 }
 
 /// Pacchetto audio codificato a bassa latenza.
@@ -867,6 +872,8 @@ impl Message<'_> {
                 put_u32(out, r.keyframes_restart);
                 put_u32(out, r.frames_encoder_busy);
                 put_u32(out, r.frames_held);
+                put_u32(out, r.lan_ipv4);
+                put_u16(out, r.lan_port);
             }
         }
         if out.len() - start > MAX_DATAGRAM {
@@ -1105,6 +1112,8 @@ pub fn decode(buf: &[u8]) -> Result<(Header, Message<'_>), DecodeError> {
             keyframes_restart: if r.done() { 0 } else { r.u32()? },
             frames_encoder_busy: if r.done() { 0 } else { r.u32()? },
             frames_held: if r.done() { 0 } else { r.u32()? },
+            lan_ipv4: if r.done() { 0 } else { r.u32()? },
+            lan_port: if r.done() { 0 } else { r.u16()? },
         }),
     };
     if matches!(msg, Message::HostReport(_)) && !r.done() {
@@ -1156,6 +1165,8 @@ mod tests {
             keyframes_restart: 6,
             frames_encoder_busy: 7,
             frames_held: 8,
+            lan_ipv4: 0xC0A8_016C,
+            lan_port: 47_800,
             ..HostReport::default()
         };
         let bytes = Message::HostReport(full).encode(hdr).expect("codifica");
@@ -1163,15 +1174,21 @@ mod tests {
             (_, Message::HostReport(r)) => assert_eq!(r, full),
             other => panic!("atteso HostReport, arrivato {other:?}"),
         }
+        // rapporto della 1.7.1: senza l'indirizzo in LAN
+        let v171 = &bytes[..bytes.len() - 6];
+        match decode(v171).expect("rapporto della 1.7.1") {
+            (_, Message::HostReport(r)) => assert_eq!((r.frames_held, r.lan_ipv4, r.lan_port), (8, 0, 0)),
+            other => panic!("atteso HostReport, arrivato {other:?}"),
+        }
         // rapporto della 1.7.0: senza i sei campi della 1.7.1
-        let v170 = &bytes[..bytes.len() - 24];
+        let v170 = &bytes[..bytes.len() - 30];
         match decode(v170).expect("rapporto della 1.7.0") {
             (_, Message::HostReport(r)) => {
                 assert_eq!((r.frames_skipped, r.keyframes_client, r.frames_encoder_busy), (9, 0, 0))
             }
             other => panic!("atteso HostReport, arrivato {other:?}"),
         }
-        let old = &bytes[..bytes.len() - 28];
+        let old = &bytes[..bytes.len() - 34];
         match decode(old).expect("rapporto della 1.3.0") {
             (_, Message::HostReport(r)) => assert_eq!((r.encoder_fps_x10, r.frames_skipped), (600, 0)),
             other => panic!("atteso HostReport, arrivato {other:?}"),
@@ -1324,6 +1341,8 @@ mod tests {
             keyframes_restart: 1,
             frames_encoder_busy: 17,
             frames_held: 40,
+            lan_ipv4: 0xC0A8_016C,
+            lan_port: 47_800,
         }));
     }
 

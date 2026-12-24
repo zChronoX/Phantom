@@ -75,4 +75,13 @@ check(deduped.count == 3, "deduplicazione quando Bonjour coincide con LAN salvat
 check(ReconnectBackoff.delaySeconds(attempt: 1) < 1.0, "primo tentativo rapido (< 1s)")
 check(ReconnectBackoff.delaySeconds(attempt: 12) == 8.0, "backoff limitato a 8s")
 
+// 8. Indirizzo LAN comunicato dall'host (il router lo ha cambiato)
+check(EndpointCandidateSelector.hostLanAddress(ipv4: 0xC0A8_016C, port: 47800) == "192.168.1.108:47800", "indirizzo dal rapporto")
+check(EndpointCandidateSelector.hostLanAddress(ipv4: 0, port: 47800) == nil, "host fuori dalla LAN")
+let moved = EndpointCandidateSelector.replacingLan(onWifi, with: "192.168.1.108:47800")
+check(moved.count == 3, "una sola LAN al posto delle vecchie")
+check(moved[0].target == .directQuic(address: "192.168.1.108:47800", isLan: true), "la LAN nuova resta prima")
+let moved5g = EndpointCandidateSelector.replacingLan(on5g, with: "192.168.1.108:47800")
+check(moved5g.last?.target == .directQuic(address: "192.168.1.108:47800", isLan: true), "in 5G resta in fondo")
+
 print("Tutti i test superati.")

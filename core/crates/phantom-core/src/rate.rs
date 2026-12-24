@@ -149,6 +149,19 @@ pub const P2P_JUDGE_MIN_LOAD: f64 = 0.3;
 pub const P2P_OVERLOAD_US: u32 = 120_000;
 /// Statistiche di fila (da 200 ms) con la coda oltre [`P2P_OVERLOAD_US`].
 pub const P2P_OVERLOAD_WINDOWS: u32 = 5;
+/// Consegnato oltre questa frazione dello spedito (senza perdite né encoder trattenuto): il collegamento porta tutto. Un
+/// ritardo alto può essere una coda nostra in una rete con molto buffer, o il ritardo del 5G che sale da solo (cambi di
+/// cella, scheduler): si vede solo provando a scendere, vedi `DelaySpike`.
+pub const SPIKE_AT_PACE_RATIO: f64 = 0.95;
+/// Riduzione di prova quando il ritardo è alto con la consegna al passo.
+pub const SPIKE_CUT_FACTOR: f64 = 0.9;
+/// Si scende ancora nello stesso episodio solo se la coda è scesa almeno a questa frazione di quella della riduzione
+/// precedente: allora era (anche) nostra.
+pub const SPIKE_HELPED_RATIO: f64 = 0.7;
+/// Un episodio finisce quando la coda resta sotto [`P2P_OVERLOAD_US`] per questo tempo (µs).
+pub const SPIKE_END_US: u64 = 2_000_000;
+/// Fra la riduzione di prova di un episodio e quella del successivo passa almeno questo tempo (µs).
+pub const SPIKE_GAP_US: u64 = 10_000_000;
 /// In P2P diretto si sale finché la coda resta sotto questa soglia (µs) e non ci sono altri segni contrari.
 pub const P2P_CLIMB_QUEUE_US: u32 = 35_000;
 /// Crescita per statistica a regime in P2P diretto (circa +13% al secondo).
@@ -380,6 +393,21 @@ struct Prev {
     at_us: u64,
 }
 
+/// Episodio di ritardo alto con la consegna al passo, in P2P diretto (dalla 1.7.2).
+///
+/// Nei test in auto dell'11–23/12 più di metà delle riduzioni avveniva con il consegnato al 97% e oltre, a raffica: il
+/// 10% ogni volta e un tetto che poi frenava la risalita, fino a 1 Mbit/s su collegamenti che portavano tutto. Ora si
+/// scende una volta di prova; se la coda non cala il ritardo non dipende da noi e si resta, altrimenti si continua.
+#[derive(Clone, Copy, Debug)]
+struct DelaySpike {
+    /// Coda alla riduzione di prova più recente (µs).
+    cut_queue_us: u32,
+    /// Quando è avvenuta (µs).
+    cut_at_us: u64,
+    /// Ultima statistica con la coda oltre [`P2P_OVERLOAD_US`] (µs).
+    last_high_us: u64,
+}
+
 /// Tetto ricordato dopo una congestione.
 #[derive(Clone, Copy, Debug)]
 struct Ceiling {
@@ -419,6 +447,8 @@ pub struct RateController {
     high_queue_streak: u32,
     /// Statistiche di fila con la coda oltre [`P2P_OVERLOAD_US`].
     overload_streak: u32,
+    /// Episodio di ritardo alto con la consegna al passo (P2P diretto).
+    spike: Option<DelaySpike>,
     cuts: CutCounters,
     /// Collegamento con il RTT che oscilla per conto suo (P2P diretto): vedi [`judge_p2p`].
     jitter_tolerant: bool,
@@ -457,6 +487,7 @@ impl RateController {
             long_pace: None,
             high_queue_streak: 0,
             overload_streak: 0,
+            spike: None,
             cuts: CutCounters::default(),
             jitter_tolerant: false,
             proven: VecDeque::new(),
@@ -782,8 +813,16 @@ impl RateController {
             let overload = self.overload_streak >= P2P_OVERLOAD_WINDOWS;
             // con pochi frame le perdite non dicono nulla: si giudica come senza perdite
             let loss = if total < MIN_FRAMES { 0.0 } else { loss };
-            let v = judge_p2p(loss, queue, pace, load, self.held_recently(now_us), overload);
-            let alarm = high || over || self.held_recently(now_us);
+            let held = self.held_recently(now_us);
+            let v = judge_p2p(loss, queue, pace, load, held, overload);
+            let alarm = high || over || held;
+            if let (true, Some(sp)) = (over, &mut self.spike) {
+                sp.last_high_us = now_us;
+            }
+            let at_pace = pace.is_some_and(|p| p.ratio() >= SPIKE_AT_PACE_RATIO);
+            if v == Verdict::Congested && at_pace && !held && loss < LOSS_WITH_QUEUE {
+                return self.on_delay_spike(now_us, queue.unwrap_or(0));
+            }
             if alarm && v != Verdict::Congested {
                 self.cuts.spared += 1;
             }
@@ -808,6 +847,41 @@ impl RateController {
             self.cuts.spared += 1;
         }
         self.apply(now_us, v)
+    }
+
+    /// Ritardo alto e duraturo con la consegna al passo: riduzione di prova, senza tetto (vedi [`DelaySpike`]).
+    fn on_delay_spike(&mut self, now_us: u64, queue_us: u32) -> Verdict {
+        let too_soon = self.last_decrease_us.is_some_and(|t| now_us.saturating_sub(t) < P2P_DECREASE_GAP_US);
+        let spare = match self.spike {
+            // stesso episodio
+            Some(sp) if now_us.saturating_sub(sp.last_high_us) <= SPIKE_END_US => {
+                let helped = f64::from(queue_us) <= f64::from(sp.cut_queue_us) * SPIKE_HELPED_RATIO;
+                if helped && !too_soon {
+                    // la prova ha funzionato: la coda è nostra, è una congestione come le altre (con il tetto)
+                    self.spike = Some(DelaySpike { cut_queue_us: queue_us, cut_at_us: now_us, last_high_us: now_us });
+                    return self.apply(now_us, Verdict::Congested);
+                }
+                true
+            }
+            Some(sp) => now_us.saturating_sub(sp.cut_at_us) < SPIKE_GAP_US,
+            None => false,
+        };
+        if spare || too_soon {
+            self.cuts.spared += 1;
+            self.last_verdict = Verdict::Hold;
+            return Verdict::Hold;
+        }
+        self.phase = Phase::Steady;
+        self.spike = Some(DelaySpike { cut_queue_us: queue_us, cut_at_us: now_us, last_high_us: now_us });
+        let next = ((self.bitrate_bps as f64 * SPIKE_CUT_FACTOR) as u64).max(self.cfg.min_bps);
+        if next < self.bitrate_bps {
+            self.decreases += 1;
+            self.cuts.congestion += 1;
+        }
+        self.bitrate_bps = next;
+        self.last_decrease_us = Some(now_us);
+        self.last_verdict = Verdict::Congested;
+        Verdict::Congested
     }
 
     fn apply(&mut self, now_us: u64, v: Verdict) -> Verdict {
@@ -1510,6 +1584,43 @@ mod tests {
         assert_eq!(c.decreases(), 0, "bitrate {}", c.bitrate_bps());
     }
 
+    /// 5G in auto: il ritardo sale da solo e resta alto, la consegna è al passo. Una riduzione di prova, che non fa
+    /// scendere la coda, e basta: niente discesa a raffica (fino alla 1.7.1 si arrivava a 1 Mbit/s).
+    #[test]
+    fn a_delay_that_a_cut_does_not_lower_is_cut_only_once() {
+        let mut c = paced(10_000_000);
+        let mut f = PacedFeeder::new();
+        for _ in 0..20 {
+            f.feed(&mut c, 5_000, 11_500_000, 11_500_000);
+        }
+        let before = c.bitrate_bps();
+        for _ in 0..100 {
+            f.feed(&mut c, 250_000, 11_500_000, 11_400_000);
+        }
+        assert_eq!(c.decreases(), 1, "20 s di ritardo alto, una riduzione");
+        assert!(c.bitrate_bps() as f64 >= before as f64 * 0.89, "{before} → {}", c.bitrate_bps());
+        // passato l'episodio si risale subito, senza un tetto
+        for _ in 0..40 {
+            f.feed(&mut c, 5_000, 11_500_000, 11_500_000);
+        }
+        assert!(c.bitrate_bps() >= before, "{before} → {}", c.bitrate_bps());
+    }
+
+    /// Coda nostra in una rete con tanto buffer (prove del 13 e 14/12: oltre un secondo): la riduzione la fa calare, quindi
+    /// si continua a scendere.
+    #[test]
+    fn a_queue_that_a_cut_lowers_is_ours_and_is_cut_again() {
+        let mut c = paced(10_000_000);
+        let mut f = PacedFeeder::new();
+        for _ in 0..20 {
+            f.feed(&mut c, 5_000, 11_500_000, 11_500_000);
+        }
+        for i in 0..40u32 {
+            f.feed(&mut c, 600_000 - i * 12_000, 11_500_000, 11_400_000);
+        }
+        assert!(c.decreases() >= 2, "riduzioni {}", c.decreases());
+    }
+
     #[test]
     fn a_queue_that_stays_huge_is_congestion_even_at_pace() {
         // poco oltre la capacità: si consegna quasi tutto, ma la coda cresce e resta enorme
@@ -1519,6 +1630,7 @@ mod tests {
             f.feed(&mut c, 5_000, 11_500_000, 11_500_000);
         }
         let mut cut_after = None;
+        let before = c.bitrate_bps();
         for i in 0..20 {
             if f.feed(&mut c, 150_000, 11_500_000, 11_200_000) == Verdict::Congested {
                 cut_after = Some(i + 1);
@@ -1527,7 +1639,7 @@ mod tests {
         }
         let n = cut_after.expect("taglio");
         assert!((P2P_OVERLOAD_WINDOWS as usize..=P2P_OVERLOAD_WINDOWS as usize + 1).contains(&n), "dopo {n}");
-        assert!(c.bitrate_bps() < 10_000_000);
+        assert!(c.bitrate_bps() < before);
         // una coda alta ma sotto la soglia del sovraccarico, con la consegna al passo, non taglia
         let mut c = paced(10_000_000);
         let mut f = PacedFeeder::new();

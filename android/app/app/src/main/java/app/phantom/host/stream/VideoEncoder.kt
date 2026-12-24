@@ -139,6 +139,11 @@ class VideoEncoder private constructor(
          * che su 5G riempie la coda.
          */
         private const val KEYFRAME_INTERVAL_WITH_REFRESH_SEC = 60
+        /**
+         * L'encoder prepara risorse (frequenza di clock) per questo multiplo dei frame configurati, dalla 1.7.2: nei log
+         * dell'11–23/12 passava lunghi tratti a ~35 fps con 88 ms di codifica, a 864p come a 720p.
+         */
+        private const val OPERATING_RATE_FACTOR = 2
         /** Limiti di quantizzazione (H.264 e HEVC, scala 0–51) con gli hint a bassa latenza, da Android 12. */
         private const val QP_MIN = 12
         private const val QP_MAX = 45
@@ -150,6 +155,8 @@ class VideoEncoder private constructor(
             val lowLatencyHints: Boolean,
             val maxLongSideOverride: Int? = null,
             val intraRefresh: Boolean = false,
+            /** Chiede risorse per il doppio dei frame (`KEY_OPERATING_RATE`), vedi [OPERATING_RATE_FACTOR]. */
+            val operatingRate: Boolean = false,
             /** Limiti dell'encoder presi alla lettera (orizzontali): ultima spiaggia se la misura ruotata è rifiutata. */
             val strictOrientation: Boolean = false,
         )
@@ -173,6 +180,9 @@ class VideoEncoder private constructor(
             val firstCodec = if (preferHevc) VideoCodec.H265 else VideoCodec.H264
             if (intraRefresh) {
                 // Se l'encoder non accetta l'intra-refresh si ricade sui tentativi normali
+                attempts.add(
+                    Attempt(firstCodec, requestedFps, setVbr = true, lowLatencyHints = true, intraRefresh = true, operatingRate = true),
+                )
                 attempts.add(Attempt(firstCodec, requestedFps, setVbr = true, lowLatencyHints = true, intraRefresh = true))
             }
             attempts.add(Attempt(firstCodec, requestedFps, setVbr = true, lowLatencyHints = true))
@@ -208,6 +218,7 @@ class VideoEncoder private constructor(
                         lowLatencyHints = attempt.lowLatencyHints,
                         maxLongSideOverride = attempt.maxLongSideOverride,
                         intraRefresh = attempt.intraRefresh,
+                        operatingRate = attempt.operatingRate,
                         strictOrientation = attempt.strictOrientation,
                         limitInputFps = limitInputFps,
                         onLog = onLog,
@@ -258,6 +269,7 @@ class VideoEncoder private constructor(
             lowLatencyHints: Boolean,
             maxLongSideOverride: Int?,
             intraRefresh: Boolean,
+            operatingRate: Boolean,
             strictOrientation: Boolean,
             limitInputFps: Boolean,
             onLog: (String) -> Unit,
@@ -304,6 +316,9 @@ class VideoEncoder private constructor(
                         // quelli di troppo prima dell'encoder (come `--max-fps` di scrcpy).
                         setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, actualFps.toFloat())
                     }
+                    if (operatingRate) {
+                        setInteger(MediaFormat.KEY_OPERATING_RATE, actualFps * OPERATING_RATE_FACTOR)
+                    }
                     if (setVbr) {
                         setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
                     }
@@ -340,7 +355,8 @@ class VideoEncoder private constructor(
                 surface = mc.createInputSurface()
                 mc.start()
                 val qpNote = if (lowLatencyHints && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) " · QP $QP_MIN–$QP_MAX" else ""
-                onLog("Encoder ${mc.name} · ${actualW}×${actualH} @ $actualFps fps${if (lowLatencyHints) " · bassa latenza" else ""}$qpNote")
+                val rateNote = if (operatingRate) " · risorse per ${actualFps * OPERATING_RATE_FACTOR} fps" else ""
+                onLog("Encoder ${mc.name} · ${actualW}×${actualH} @ $actualFps fps${if (lowLatencyHints) " · bassa latenza" else ""}$qpNote$rateNote")
                 if (intraRefresh) onLog("Intra-refresh attivo (${codecType.name}, periodo $actualFps frame)")
                 logRecoveryCapabilities(mc, onLog)
                 return VideoEncoder(

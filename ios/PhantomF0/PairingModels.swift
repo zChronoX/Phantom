@@ -211,6 +211,44 @@ enum EndpointCandidateSelector {
     }
 }
 
+extension EndpointCandidateSelector {
+    /// Indirizzo «a.b.c.d:porta» dal rapporto dell'host (dalla 1.7.2); `nil` se l'host non è in una rete locale.
+    static func hostLanAddress(ipv4: UInt32, port: UInt16) -> String? {
+        guard ipv4 != 0, port != 0 else { return nil }
+        let bytes = [24, 16, 8, 0].map { String((ipv4 >> UInt32($0)) & 0xFF) }
+        return EndpointParser.normalizeAddress(bytes.joined(separator: ".") + ":\(port)")
+    }
+
+    /// Candidati con l'indirizzo LAN che l'host ha appena comunicato al posto di quelli vecchi (cambiati dal router).
+    /// L'ordine resta: la LAN nuova prende il posto della prima LAN, o va in fondo se non ce n'era una.
+    static func replacingLan(_ endpoints: [RemoteEndpointCandidate], with address: String) -> [RemoteEndpointCandidate] {
+        func isLan(_ c: RemoteEndpointCandidate) -> Bool {
+            if case let .directQuic(_, lan) = c.target { return lan }
+            return false
+        }
+        let old = endpoints.first(where: isLan)
+        let fresh = RemoteEndpointCandidate(
+            target: .directQuic(address: address, isLan: true),
+            label: "LAN",
+            timeoutMs: old?.timeoutMs ?? 2_000
+        )
+        var out: [RemoteEndpointCandidate] = []
+        var placed = false
+        for c in endpoints {
+            if isLan(c) {
+                if !placed {
+                    out.append(fresh)
+                    placed = true
+                }
+            } else {
+                out.append(c)
+            }
+        }
+        if !placed { out.append(fresh) }
+        return out
+    }
+}
+
 /// Politica di backoff per la riconnessione automatica (es. cambio Wi-Fi ↔ 5G/4G).
 enum ReconnectBackoff {
     static let maxAttempts = 12

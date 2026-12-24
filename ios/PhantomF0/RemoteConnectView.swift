@@ -171,6 +171,11 @@ struct PhantomHomeView: View {
                 deviceStore.update(id: device.id, name: name, lanAddress: .some(lan), remoteAddress: .some(remote))
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .phantomHostLanAddress)) { note in
+            // il router ha dato al telefono un altro indirizzo: si salva, così il prossimo avvio va dritto in LAN
+            guard let id = note.userInfo?["id"] as? String, let address = note.userInfo?["address"] as? String else { return }
+            deviceStore.update(id: id, lanAddress: .some(address))
+        }
         .fullScreenCover(item: $activeMode) { route in
             RemoteSessionView(mode: route.sessionMode, showTouchIndicators: showTouchIndicators)
         }

@@ -9,8 +9,11 @@
 //! (`(capture_ts - primo) / durata del pacchetto`, arrotondato): perdite e doppioni non spostano più gli altri.
 //! La riproduzione parte con un ritardo iniziale (`initial_delay`) che lascia ai pacchetti il tempo di arrivare;
 //! un pacchetto mancante si aspetta finché la sua ora non è quasi arrivata (`skip_margin`), poi si salta (silenzio
-//! di un pacchetto). Se i pacchetti arrivano troppo tardi più volte di fila il ritardo cresce di un passo; se il
-//! buffer si gonfia troppo (orologi di Android e iPhone leggermente diversi) si torna al ritardo giusto.
+//! di un pacchetto). Se i pacchetti arrivano troppo tardi più volte di fila il ritardo cresce di un passo.
+//! Dalla 1.7.2 cresce anche quando il riproduttore resta a secco più volte (blocchi della rete più lunghi del ritardo:
+//! i pacchetti non arrivano tardi, arrivano tutti insieme dopo), e cala piano quando la rete è tranquilla. Fuori casa il
+//! ritardo di partenza è più lungo ([`JitterConfig::mobile`]).
+//! Se il buffer si gonfia troppo (orologi di Android e iPhone leggermente diversi) si torna al ritardo giusto.
 //!
 //! Il buffer non conosce l'orologio di riproduzione: l'app gli passa la posizione attuale del riproduttore
 //! (`playhead`, in campioni) e lui risponde con i pacchetti da accodare e, se serve, la nuova posizione da impostare
@@ -37,6 +40,17 @@ pub struct JitterConfig {
     pub late_threshold: usize,
     /// Finestra in cui si contano i ritardatari (µs, orologio locale).
     pub late_window_us: u64,
+    /// Quante volte il riproduttore può restare a secco in `starve_window_us` prima che il ritardo cresca.
+    pub starve_threshold: usize,
+    /// Finestra in cui si contano (µs, orologio locale).
+    pub starve_window_us: u64,
+    /// Quando i pacchetti tornano dopo un blocco si aspetta questo tempo prima di ripartire (µs): l'arretrato arriva a
+    /// raffica, e ripartendo dal primo pacchetto ci si ritroverebbe con troppo audio in coda.
+    pub settle_us: u64,
+    /// Senza guai per questo tempo il ritardo cresciuto cala di `relax_step_us` (µs).
+    pub relax_after_us: u64,
+    /// Vedi `relax_after_us`.
+    pub relax_step_us: u64,
     /// Oltre `ritardo + excess_us` di audio in coda per `excess_hold_us` si torna al ritardo giusto.
     pub excess_us: u64,
     /// Per quanto l'eccesso deve durare prima di intervenire (µs, orologio locale).
@@ -63,12 +77,30 @@ impl JitterConfig {
             skip_margin_us: 12_000,
             late_threshold: 3,
             late_window_us: 3_000_000,
+            starve_threshold: 2,
+            starve_window_us: 20_000_000,
+            settle_us: 0,
+            relax_after_us: 60_000_000,
+            relax_step_us: 10_000,
             excess_us: 200_000,
             excess_hold_us: 3_000_000,
             discontinuity_us: 3_000_000,
             max_pending: 256,
             max_rate_offset: 0.005,
             rate_correction_s: 4.0,
+        }
+    }
+
+    /// Valori per il collegamento fuori casa (P2P su 5G): si parte con più margine e si può crescere di più. L'audio
+    /// arriva più in ritardo sull'immagine ma si interrompe meno (scelta dell'utente, 24/12).
+    pub fn mobile(sample_rate: u32) -> Self {
+        JitterConfig {
+            initial_delay_us: 200_000,
+            max_delay_us: 600_000,
+            delay_step_us: 60_000,
+            settle_us: 60_000,
+            relax_step_us: 20_000,
+            ..JitterConfig::aac(sample_rate)
         }
     }
 
@@ -136,6 +168,12 @@ pub struct AudioJitter {
     highest: Option<i64>,
     recently_skipped: VecDeque<i64>,
     late_at: VecDeque<u64>,
+    /// Quando il riproduttore è rimasto a secco, di recente.
+    starved_at: VecDeque<u64>,
+    /// Da quando sono tornati i pacchetti dopo un blocco (vedi `settle_us`).
+    starving_since: Option<u64>,
+    /// Ultimo guaio o ultimo calo del ritardo, per `relax_after_us`.
+    calm_since_us: Option<u64>,
     excess_since: Option<u64>,
     delay_us: u64,
     needs_resync: bool,
@@ -156,6 +194,9 @@ impl AudioJitter {
             highest: None,
             recently_skipped: VecDeque::new(),
             late_at: VecDeque::new(),
+            starved_at: VecDeque::new(),
+            starving_since: None,
+            calm_since_us: None,
             excess_since: None,
             delay_us: cfg.initial_delay_us,
             needs_resync: true,
@@ -188,7 +229,27 @@ impl AudioJitter {
         self.highest = None;
         self.recently_skipped.clear();
         self.excess_since = None;
+        self.starving_since = None;
         self.needs_resync = true;
+    }
+
+    /// Il riproduttore è rimasto a secco: il blocco è durato più del ritardo. Se succede ancora, il ritardo non basta e
+    /// cresce (`true`).
+    fn note_starved(&mut self, now_us: u64) -> bool {
+        self.starved_at.push_back(now_us);
+        self.calm_since_us = Some(now_us);
+        let grow = self.starved_at.len() >= self.cfg.starve_threshold && self.delay_us < self.cfg.max_delay_us;
+        if grow {
+            self.grow_delay(now_us);
+        }
+        grow
+    }
+
+    fn grow_delay(&mut self, now_us: u64) {
+        self.delay_us = (self.delay_us + self.cfg.delay_step_us).min(self.cfg.max_delay_us);
+        self.late_at.clear();
+        self.starved_at.clear();
+        self.calm_since_us = Some(now_us);
     }
 
     /// Aggiorna la velocità consigliata: proporzionale allo scarto tra audio in coda (media mobile) e ritardo voluto,
@@ -256,6 +317,17 @@ impl AudioJitter {
             self.late_at.pop_front();
         }
 
+        while self.starved_at.front().is_some_and(|&t| now_us.saturating_sub(t) > self.cfg.starve_window_us) {
+            self.starved_at.pop_front();
+        }
+        // rete tranquilla da un po': il ritardo cresciuto cala di un passo; l'audio in coda si riassorbe da solo con la
+        // correzione di velocità, senza salti
+        if now_us.saturating_sub(*self.calm_since_us.get_or_insert(now_us)) >= self.cfg.relax_after_us {
+            self.calm_since_us = Some(now_us);
+            self.delay_us =
+                self.delay_us.saturating_sub(self.cfg.relax_step_us).max(self.cfg.initial_delay_us.min(self.delay_us));
+        }
+
         let delay_samples = self.cfg.us_to_samples(self.delay_us);
         let newest_end = self.frame_pts(highest + 1);
         let mut playhead = playhead_samples;
@@ -263,8 +335,7 @@ impl AudioJitter {
         // 1) troppi ritardatari: il ritardo non basta, si allunga di un passo e si riparte da lì
         if !self.needs_resync && self.late_at.len() >= self.cfg.late_threshold && self.delay_us < self.cfg.max_delay_us
         {
-            self.delay_us = (self.delay_us + self.cfg.delay_step_us).min(self.cfg.max_delay_us);
-            self.late_at.clear();
+            self.grow_delay(now_us);
             self.needs_resync = true;
         }
 
@@ -282,7 +353,16 @@ impl AudioJitter {
             }
             // sono arrivati pacchetti nuovi ma il riproduttore è già oltre: lo stream si era fermato (rete bloccata),
             // si riparte dai nuovi. Se invece non arriva più niente (fine dello stream) non si fa nulla.
-            if buffered < -self.cfg.us_to_samples(self.cfg.skip_margin_us) && self.next.is_some_and(|n| n <= highest) {
+            if self.starving_since.is_some()
+                || (buffered < -self.cfg.us_to_samples(self.cfg.skip_margin_us)
+                    && self.next.is_some_and(|n| n <= highest))
+            {
+                let since = *self.starving_since.get_or_insert(now_us);
+                if now_us.saturating_sub(since) < self.cfg.settle_us {
+                    out.playback_rate = self.rate;
+                    return out;
+                }
+                self.note_starved(now_us);
                 self.needs_resync = true;
             }
         }
@@ -297,6 +377,7 @@ impl AudioJitter {
             let start_index = (start_playhead / frame).max(first_kept);
             self.next = Some(start_index);
             self.excess_since = None;
+            self.starving_since = None;
             self.needs_resync = false;
             self.buffered_avg = None;
             self.rate = 1.0;
@@ -312,10 +393,13 @@ impl AudioJitter {
         out.playback_rate = self.rate;
         let margin = self.cfg.us_to_samples(self.cfg.skip_margin_us);
         let Some(mut next) = self.next else { return out };
+        // pacchetti arrivati, ma tutti insieme e dopo la loro ora (raffica dopo un blocco): anche questo è restare a secco
+        let mut too_late = false;
         while next <= highest {
             if self.frame_pts(next + 1) <= p {
                 // è già tutto nel passato del riproduttore: accodarlo non serve, si conta come buco
                 self.stats.skipped += 1;
+                too_late |= out.resync_playhead.is_none() && self.pending.contains_key(&next);
                 next += 1;
             } else if let Some(data) = self.pending.get(&next) {
                 out.frames.push(ReadyAudio { pts_samples: self.frame_pts(next), data: data.clone() });
@@ -333,6 +417,9 @@ impl AudioJitter {
             }
         }
         self.next = Some(next);
+        if too_late && self.note_starved(now_us) {
+            self.needs_resync = true;
+        }
 
         // si tengono i pacchetti già consegnati finché non sono stati suonati: una risincronizzazione che torna
         // indietro (ritardo più lungo) li può riconsegnare
@@ -364,6 +451,63 @@ mod tests {
 
     fn indices(poll: &JitterPoll) -> Vec<i64> {
         poll.frames.iter().map(|f| f.pts_samples / 1024).collect()
+    }
+
+    fn poll(j: &mut AudioJitter, now: u64, clock: &mut Option<(u64, i64)>) {
+        let playhead = clock.map(|(at, s)| s + ((now - at) * u64::from(SR) / 1_000_000) as i64);
+        if let Some(s) = j.poll(now, playhead).resync_playhead {
+            *clock = Some((now, s));
+        }
+    }
+
+    /// Simula `seconds` di audio con un blocco della rete di `stall_ms` ogni `every_ms`: l'arretrato arriva alla fine.
+    fn with_stalls(cfg: JitterConfig, seconds: u64, stall_ms: u64, every_ms: u64) -> AudioJitter {
+        let mut j = AudioJitter::new(cfg);
+        let mut next = 0i64;
+        // posizione del riproduttore: (istante, campioni) dell'ultima ripartenza
+        let mut clock: Option<(u64, i64)> = None;
+        for ms in 0..seconds * 1000 {
+            let now = ms * 1000;
+            let stalled = every_ms > 0 && ms % every_ms >= every_ms - stall_ms;
+            while !stalled && (ts(next) - ts(0)) <= now {
+                j.push(now, ts(next), vec![0]);
+                next += 1;
+                // come nell'app: si interroga a ogni pacchetto e ogni 10 ms
+                poll(&mut j, now, &mut clock);
+            }
+            if ms % 10 == 0 {
+                poll(&mut j, now, &mut clock);
+            }
+        }
+        j
+    }
+
+    /// Blocchi della rete più lunghi del ritardo: fino alla 1.7.1 si ripartiva ogni volta con lo stesso ritardo (1205
+    /// risincronizzazioni il 15/12, 1397 il 16/12, con il ritardo fermo a 80–110 ms). Ora il ritardo cresce e bastano poche.
+    #[test]
+    fn repeated_stalls_make_the_delay_grow() {
+        let j = with_stalls(JitterConfig::mobile(SR), 120, 350, 4_000);
+        let s = j.stats();
+        assert!(s.delay_us >= 320_000, "ritardo {} ms", s.delay_us / 1000);
+        assert!(s.resyncs <= 10, "30 blocchi, risincronizzazioni {}", s.resyncs);
+        let fixed = JitterConfig { starve_threshold: usize::MAX, settle_us: 0, ..JitterConfig::aac(SR) };
+        let old = with_stalls(fixed, 120, 350, 4_000).stats();
+        assert!(old.resyncs >= 30, "com'era: una o più per blocco ({})", old.resyncs);
+    }
+
+    /// Con la rete tranquilla il ritardo cresciuto torna piano a quello di partenza, senza scendere sotto.
+    #[test]
+    fn a_grown_delay_relaxes_when_the_network_is_quiet() {
+        let cfg = JitterConfig::mobile(SR);
+        let mut j = with_stalls(cfg, 1, 0, 0);
+        j.grow_delay(1_000_000);
+        j.grow_delay(1_000_000);
+        assert_eq!(j.stats().delay_us, cfg.initial_delay_us + 2 * cfg.delay_step_us);
+        for s in 1..1_200u64 {
+            let _ = j.poll(s * 1_000_000, Some(0));
+        }
+        assert!(j.stats().delay_us <= cfg.initial_delay_us + cfg.delay_step_us, "{}", j.stats().delay_us);
+        assert!(j.stats().delay_us >= cfg.initial_delay_us);
     }
 
     /// Il primo pacchetto avvia la riproduzione con il ritardo iniziale; i successivi escono in ordine.

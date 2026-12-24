@@ -127,4 +127,15 @@ class AnnexBFramePrepTest {
         )
         assertEquals("", HostFormatHelpers.selectPreferredLanIpv4(emptyList()))
     }
+
+    @Test
+    fun lanAddressForTheClientIsOnlyWifiOrEthernet() {
+        assertEquals(
+            0xC0A8016CL,
+            HostFormatHelpers.lanIpv4ForClient(listOf("rmnet0" to "10.20.30.40", "wlan0" to "192.168.1.108")),
+        )
+        // solo rete cellulare o VPN: niente indirizzo di casa
+        assertEquals(0L, HostFormatHelpers.lanIpv4ForClient(listOf("rmnet_data1" to "10.20.30.40", "tun0" to "100.64.0.3")))
+        assertEquals(0L, HostFormatHelpers.lanIpv4ForClient(emptyList()))
+    }
 }

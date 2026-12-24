@@ -1,11 +1,15 @@
 # Stato del lavoro
 
-Ultimo aggiornamento: 2026-12-10. Branch `main`, base `d339a7a` (v1.7.0 + correzione della CI) più la v1.7.1 (diff consegnato).
+Ultimo aggiornamento: 2026-12-24. Branch `main`, base `0861370` (v1.7.1) più la v1.7.2 (diff consegnato).
 Roadmap fino alla 2.0.0: documento di progetto «claude/PHANTOM-HANDOFF-ROADMAP.md».
 Regole di lavoro in `AGENTS.md`; ripresa in `HANDOFF.md`.
 
 ## Ultime release
 
+- **v1.7.2** (2026-12-24): dopo due settimane di uso misto, anche in auto. Una richiesta produce un solo keyframe (prima
+  due); in P2P un ritardo che sale da solo non fa più crollare il bitrate; copia sulla GPU a priorità alta e immagini in
+  lavorazione nell'encoder decise a prove; buffer dell'audio più lungo fuori casa e che cresce davvero; il telefono
+  comunica il suo indirizzo in LAN.
 - **v1.7.1** (2026-12-10): correzioni dopo i test della 1.7.0 a casa (5G a 14,8 Mbit/s mediani, 0 svuotamenti). L'encoder
   alimentato dalla GPU non riceve più immagini di quante ne codifica (in LAN la codifica era arrivata a 463 ms); in LAN
   un taglio con l'encoder trattenuto non dimezza più il bitrate (era sceso a 720p); I-frame periodici ogni 60 s con

@@ -13,6 +13,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.Process
 import android.view.Surface
+import app.phantom.host.core.EncoderDepth
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
@@ -38,10 +39,13 @@ import kotlin.math.abs
  * nel worker `app_process` della modalità Root.
  *
  * Dalla 1.7.1 si aspetta anche l'encoder: un'immagine nuova parte solo se l'encoder ne ha meno di
- * [MAX_IN_FLIGHT] ancora in lavorazione (disegnate e non ancora uscite, vedi [onEncoded]). Con la 1.7.0 il disegno
+ * tante (3 all'inizio, poi decide [EncoderDepth]) ancora in lavorazione (disegnate e non ancora uscite, vedi [onEncoded]). Con la 1.7.0 il disegno
  * non aspettava: quando l'encoder non teneva i 60 fps (a 864×1920 nei test del 10/12 ne faceva 39) le immagini si
  * accodavano davanti a lui e la «codifica» arrivava a 463 ms, lo stesso difetto della 1.5.0 (232 ms) che sul percorso
  * senza GPU risolve `KEY_MAX_FPS_TO_ENCODER`. Così l'attesa resta qui, dove si tiene solo l'immagine più recente.
+ *
+ * Dalla 1.7.2 il contesto OpenGL chiede la priorità alta (`EGL_IMG_context_priority`, come il compositore di Android):
+ * la copia è un lavoro da niente, ma con un gioco che occupa la GPU restava in coda dietro ai suoi disegni.
  *
  * Se qualcosa va storto dentro OpenGL l'errore finisce in [failure]: la sessione torna al percorso di prima.
  */
@@ -112,6 +116,23 @@ class GlFramePump(
     /** Immagini più numerose rimaste in lavorazione nell'encoder (per il log, si azzera con [takeMaxInFlight]). */
     private val maxInFlightSeen = AtomicInteger(0)
 
+    /** Quante immagini tenere in lavorazione. Solo dal thread `phantom-gl`. */
+    private val encoderDepth = EncoderDepth()
+    private var depthWindowNs = 0L
+    private var depthFrames = 0
+    private var depthBusy = 0L
+    @Volatile
+    private var currentDepth = encoderDepth.depth
+
+    /** Attesa media fra la cattura e il passaggio all'encoder (somma in ns e immagini, vedi [takeWaitMs]). */
+    private val waitSumNs = AtomicLong(0)
+    private val waitCount = AtomicInteger(0)
+
+    /** Il contesto OpenGL ha ottenuto la priorità alta. */
+    @Volatile
+    var highPriority = false
+        private set
+
     /** Immagini disegnate e non ancora uscite dall'encoder. */
     private val inFlight = AtomicInteger(0)
     @Volatile
@@ -176,7 +197,43 @@ class GlFramePump(
             if (n <= 0 || inFlight.compareAndSet(n, n - 1)) break
         }
         if (released) return
-        handler.post { drawWhenAllowed() }
+        handler.post {
+            noteEncodedForDepth()
+            drawWhenAllowed()
+        }
+    }
+
+    /** Una finestra al secondo per [EncoderDepth]. */
+    private fun noteEncodedForDepth() {
+        val now = System.nanoTime()
+        if (depthWindowNs == 0L) {
+            depthWindowNs = now
+            depthBusy = framesEncoderBusy.get()
+            depthFrames = 0
+            return
+        }
+        depthFrames++
+        val elapsed = now - depthWindowNs
+        if (elapsed < DEPTH_WINDOW_NS) return
+        val busy = framesEncoderBusy.get()
+        // carico: almeno metà dei frame usciti aveva dietro un'immagine che aspettava l'encoder. Una finestra lunga vuol
+        // dire che lo schermo si era fermato, e non dice nulla
+        val loaded = elapsed < 2 * DEPTH_WINDOW_NS && depthFrames >= 10 && (busy - depthBusy) * 2 >= depthFrames
+        encoderDepth.onWindow(now / 1_000_000L, depthFrames * 1e9 / elapsed, loaded)
+        currentDepth = encoderDepth.depth
+        depthWindowNs = now
+        depthBusy = busy
+        depthFrames = 0
+    }
+
+    /** Immagini ammesse adesso in lavorazione nell'encoder (per il log). */
+    val depth: Int get() = currentDepth
+
+    /** Attesa media (ms) fra la cattura dello schermo e il passaggio all'encoder dall'ultima chiamata, per il log. */
+    fun takeWaitMs(): Long {
+        val n = waitCount.getAndSet(0)
+        val sum = waitSumNs.getAndSet(0)
+        return if (n > 0) sum / n / 1_000_000L else 0L
     }
 
     /** Il massimo di immagini in lavorazione nell'encoder visto dall'ultima chiamata (per il log). */
@@ -226,13 +283,36 @@ class GlFramePump(
             "eglChooseConfig: ${eglError()}"
         }
         val config = configs[0] ?: throw IllegalStateException("eglChooseConfig: nessuna configurazione")
-        eglContext = EGL14.eglCreateContext(
-            eglDisplay,
-            config,
-            EGL14.EGL_NO_CONTEXT,
-            intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE),
-            0,
-        )
+        val extensions = EGL14.eglQueryString(eglDisplay, EGL14.EGL_EXTENSIONS).orEmpty()
+        if (extensions.contains("EGL_IMG_context_priority")) {
+            // è una richiesta: il driver può dare meno (o rifiutare, e allora si crea il contesto normale)
+            eglContext = EGL14.eglCreateContext(
+                eglDisplay,
+                config,
+                EGL14.EGL_NO_CONTEXT,
+                intArrayOf(
+                    EGL14.EGL_CONTEXT_CLIENT_VERSION, 2,
+                    EGL_CONTEXT_PRIORITY_LEVEL_IMG, EGL_CONTEXT_PRIORITY_HIGH_IMG,
+                    EGL14.EGL_NONE,
+                ),
+                0,
+            )
+            if (eglContext != EGL14.EGL_NO_CONTEXT) {
+                val got = IntArray(1)
+                highPriority = EGL14.eglQueryContext(eglDisplay, eglContext, EGL_CONTEXT_PRIORITY_LEVEL_IMG, got, 0) &&
+                    got[0] == EGL_CONTEXT_PRIORITY_HIGH_IMG
+            }
+            EGL14.eglGetError()
+        }
+        if (eglContext == EGL14.EGL_NO_CONTEXT) {
+            eglContext = EGL14.eglCreateContext(
+                eglDisplay,
+                config,
+                EGL14.EGL_NO_CONTEXT,
+                intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE),
+                0,
+            )
+        }
         check(eglContext != EGL14.EGL_NO_CONTEXT) { "eglCreateContext: ${eglError()}" }
         eglSurface = EGL14.eglCreateWindowSurface(eglDisplay, config, encoderSurface, intArrayOf(EGL14.EGL_NONE), 0)
         check(eglSurface != EGL14.EGL_NO_SURFACE) { "eglCreateWindowSurface: ${eglError()}" }
@@ -291,7 +371,7 @@ class GlFramePump(
         // prima l'encoder: con troppe immagini in lavorazione la nuova aspetta qui (onEncoded la ridisegna appena si
         // libera un posto). Se l'encoder non restituisce nulla per un po' (sospeso, o ha scartato un'immagine) il conto
         // riparte, per non fermarsi per sempre
-        if (inFlight.get() >= MAX_IN_FLIGHT) {
+        if (inFlight.get() >= currentDepth) {
             val last = maxOf(lastEncodedNs, lastDrawNs)
             if (now - last < ENCODER_STALL_NS) {
                 if (!pendingCountedBusy) {
@@ -361,6 +441,10 @@ class GlFramePump(
         if (pts <= lastPtsNs) pts = lastPtsNs + 1_000L
         EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, pts)
         check(EGL14.eglSwapBuffers(eglDisplay, eglSurface)) { "eglSwapBuffers: ${eglError()}" }
+        if (!pendingIsRefresh && pts == captured) {
+            waitSumNs.addAndGet((nowNs - captured).coerceAtLeast(0L))
+            waitCount.incrementAndGet()
+        }
         lastPtsNs = pts
         lastDrawNs = nowNs
         pending = false
@@ -462,11 +546,11 @@ class GlFramePump(
         private const val CLOSE_TIMEOUT_MS = 1_000L
         /** Con l'encoder trattenuto si richiede il via libera ogni tanto (ns). */
         private const val HOLD_RETRY_NS = 4_000_000L
-        /**
-         * Immagini al massimo in lavorazione nell'encoder. L'encoder lavora a catena: con ~50 ms dalla cattura all'uscita
-         * a 60 fps ne ha 3 in corso. Se non tiene il passo la latenza resta al più 3 immagini invece di crescere.
-         */
-        const val MAX_IN_FLIGHT = 3
+        /** Finestra di misura per [EncoderDepth] (ns). */
+        private const val DEPTH_WINDOW_NS = 1_000_000_000L
+        /** Costanti di `EGL_IMG_context_priority` (non ci sono in `EGL14`). */
+        private const val EGL_CONTEXT_PRIORITY_LEVEL_IMG = 0x3100
+        private const val EGL_CONTEXT_PRIORITY_HIGH_IMG = 0x3101
         /** Encoder occupato: si riprova dopo questo tempo (ns), oltre al ridisegno appena esce un frame. */
         private const val BUSY_RETRY_NS = 2_000_000L
         /** Nessun frame dall'encoder per così tanto con immagini in lavorazione: il conto riparte (ns). */

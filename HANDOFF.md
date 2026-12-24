@@ -1,9 +1,36 @@
 # Handoff
 
 Scritto: 2026-11-20; aggiornato il 2026-11-24 con la **v1.5.0** (frammenti che seguono la MTU, stalli assorbiti dalla coda, qualità stabile con backoff delle risalite, parità adattiva, ritorno in LAN, diagnosi in un tocco, HUD compatta, silenzio e video in pausa in background, avvio automatico dell'host, limiti di QP, README). Roadmap completa nel documento di progetto «claude/PHANTOM-HANDOFF-ROADMAP.md».
-Branch: main - base `d339a7a` (v1.7.0 `db66dec` + correzione della CI in debug, commit e tag dell'utente) + v1.7.1 consegnata come diff (vedi «Uncommitted changes»). I commit li fa l'utente: si consegna un `.diff` e un messaggio di commit, niente `format-patch`.
+Branch: main - base `0861370` (v1.7.1, commit e tag dell'utente) + v1.7.2 consegnata come diff (vedi «Uncommitted changes»). I commit li fa l'utente: si consegna un `.diff` e un messaggio di commit, niente `format-patch`.
 Cartella sul PC: `C:\Users\Giovanni\Documents\Progetti personali\Phantom\Phantom` (spostata dall'utente).
 Archivio locale: `archive/f0-avsamplebuffer` - commit 04361a0
+
+## Esito dei test 1.7.1 (11–23/12) e risposta della 1.7.2 (24/12)
+
+Sette diagnosi, tutte in P2P diretto (casa, 5G fermo, auto con e senza CarPlay). Tabella e dettagli nella roadmap del
+progetto. Cause trovate e risposta:
+- **Keyframe doppi**: nel log al minuto «periodici» ≈ 1 + numero delle richieste (171 minuti). L'app interrogava
+  `wants_keyframe` a ogni datagramma e ripeteva la richiesta all'encoder; l'ultima restava in sospeso e produceva un
+  secondo IDR. → `Host::take_keyframe_request` (una volta sola, di nuovo dopo `KEY_REASK_US`), `note_encoder_restart(now)`
+  (l'encoder nuovo comincia da solo da un IDR, `KEY_RESTART_WAIT_US`), `key_already_on_its_way` (richiesta incrociata con
+  il keyframe). `wants_keyframe` resta come stato, senza effetti.
+- **Riduzioni con la consegna al passo**: la regola `P2P_OVERLOAD_US` (120 ms per 1 s) scattava per il RTT del 5G in auto.
+  → `DelaySpike`/`on_delay_spike` in `rate.rs`: con consegnato ≥ 95%, senza perdite né encoder trattenuto, una riduzione di
+  prova del 10% senza tetto; si continua (come congestione normale) solo se la coda scende al 70%; un episodio ogni 10 s
+  almeno. Le prove di rete del 13 e 14/12 mostrano code vere di oltre 1 s nella rete mobile: per questo la prova serve.
+- **Encoder a 35 fps / 88 ms** (22 finestre su 25 il 23/12), uguale a 864p e 720p: un tetto a 720p non serve, e infatti
+  non c'è. Ipotesi: contesa della GPU con il gioco, o clock basso. → contesto EGL a priorità alta, `KEY_OPERATING_RATE` =
+  2 × fps (primo tentativo, con ripiego), `core/EncoderDepth.kt` (2–5 immagini in lavorazione, decise a prove). **Non
+  verificabile nel container**: lo dicono le righe «Encoder (ultimi 30 s)» con «attesa media prima dell'encoder».
+- **Audio**: 1397 risincronizzazioni il 16/12 (in due ore, compreso il background) con il ritardo fermo a 80–110 ms:
+  `AudioJitter` cresceva solo per i ritardatari, mai restando a secco. → `note_starved`, `settle_us`, `relax_after_us`,
+  profilo `JitterConfig::mobile` (`AudioJitterBuffer::new_mobile`) in P2P.
+- **Indirizzo LAN**: due campi in coda a `HostReport` (`lan_ipv4`, `lan_port`), `HostFormatHelpers.lanIpv4ForClient`;
+  sull'iPhone `noteHostLanAddress` aggiorna candidati, ritorno in LAN e dispositivo salvato (notifica
+  `phantomHostLanAddress`).
+- **Banco**: scenario `cellular_drive` («5g-auto»), tracce sature senza perdite casuali e con la coda misurata
+  (`SATURATED_MS`), `PHANTOM_ONLY=1` per un report breve. 5G in auto 3,0 → 10,7 Mbit/s; traccia 5G del 13/12 8,1 → 9,4
+  (latenza p95 273 → 365 ms); traccia in auto del 14/12 1,8 → 2,0; altri scenari invariati.
 
 ## Esito dei test 1.7.0 (10/12, a casa) e risposta della 1.7.1 (10/12)
 
@@ -599,6 +626,10 @@ Atteso: cinque blocchi, ognuno con «Tutti i test superati» (l'ultimo è
 «sessione (apertura e chiusura)»).
 
 ## Uncommitted changes
+
+**v1.7.2** (base: commit `0861370` = v1.7.1). Consegnata come `phantom-v1.7.2.diff` + messaggio di commit. Verifiche nel
+container: fmt, clippy `-D warnings`, doc, `cargo test --workspace` in release e in debug, binding rigenerati, `kotlinc` di
+`main` + test e 39 test JVM, Swift senza errori di sintassi (tree-sitter; compilazione e test Swift solo in CI).
 
 **v1.7.1** (base: commit `d339a7a` = v1.7.0 + correzione della CI in debug). Consegnata come `phantom-v1.7.1.diff` +
 messaggio di commit. Verifiche nel container: fmt, clippy `-D warnings`, doc, `cargo test --workspace` **in release e

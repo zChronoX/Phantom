@@ -620,6 +620,10 @@ pub struct HostReportInfo {
     /// Immagini non codificate perché la coda di invio era piena (cumulativo, dalla 1.7.1): già comprese in
     /// `frames_skipped`.
     pub frames_held: u32,
+    /// Indirizzo IPv4 dell'host sulla rete di casa (dalla 1.7.2; 0 = nessuno, o host più vecchio).
+    pub lan_ipv4: u32,
+    /// Porta QUIC dell'host in LAN (0 = ignota).
+    pub lan_port: u16,
 }
 
 impl From<HostReportInfo> for ProtoHostReport {
@@ -643,6 +647,8 @@ impl From<HostReportInfo> for ProtoHostReport {
             keyframes_restart: r.keyframes_restart,
             frames_encoder_busy: r.frames_encoder_busy,
             frames_held: r.frames_held,
+            lan_ipv4: r.lan_ipv4,
+            lan_port: r.lan_port,
         }
     }
 }
@@ -668,6 +674,8 @@ impl From<ProtoHostReport> for HostReportInfo {
             keyframes_restart: r.keyframes_restart,
             frames_encoder_busy: r.frames_encoder_busy,
             frames_held: r.frames_held,
+            lan_ipv4: r.lan_ipv4,
+            lan_port: r.lan_port,
         }
     }
 }
@@ -765,8 +773,15 @@ impl PhantomHost {
         lock(&self.inner).host.on_datagram(now_us, &data)
     }
 
-    /// `true` se l'encoder deve produrre un keyframe adesso (richiesta del client o inizio sessione): l'app lo chiede
-    /// all'encoder (`requestSyncFrame` su MediaCodec) e poi passa a [`PhantomHost::send_frame`] il frame uscito.
+    /// L'app deve chiedere adesso un keyframe all'encoder (`requestSyncFrame` su MediaCodec)? `true` una volta sola
+    /// per richiesta, e di nuovo solo se il keyframe non esce entro ~0,7 s (dalla 1.7.2): va chiamata solo quando,
+    /// con `true`, lo si chiede davvero.
+    pub fn take_keyframe_request(&self, now_us: u64) -> bool {
+        lock(&self.inner).host.take_keyframe_request(now_us)
+    }
+
+    /// `true` finché si aspetta un keyframe (richiesta del client o inizio sessione). Per chiederlo all'encoder si
+    /// usa [`PhantomHost::take_keyframe_request`], che non ripete la richiesta.
     pub fn wants_keyframe(&self, now_us: u64) -> bool {
         lock(&self.inner).host.wants_keyframe(now_us)
     }
@@ -861,7 +876,7 @@ impl PhantomHost {
             }
             if plan.skip {
                 report.skipped = true;
-                report.request_keyframe = g.host.wants_keyframe(capture_ts_us);
+                report.request_keyframe = g.host.take_keyframe_request(capture_ts_us);
                 return report;
             }
         }
@@ -884,7 +899,7 @@ impl PhantomHost {
         if g.host.frame_sent(capture_ts_us, key, report.bytes as usize, report.queue_overflows, link) {
             report.drain_started = true;
         }
-        report.request_keyframe = g.host.wants_keyframe(capture_ts_us);
+        report.request_keyframe = g.host.take_keyframe_request(capture_ts_us);
         report
     }
 
@@ -955,9 +970,9 @@ impl PhantomHost {
     }
 
     /// L'app ha creato un encoder nuovo (cambio di risoluzione, ritorno dal background, ripiego): il suo primo
-    /// keyframe si conta fra quelli di avvio (dalla 1.7.1). Non cambia nulla nell'invio.
-    pub fn note_encoder_restart(&self) {
-        lock(&self.inner).host.note_encoder_restart();
+    /// keyframe si conta fra quelli di avvio (dalla 1.7.1) e, dato che arriva da solo, non va chiesto (dalla 1.7.2).
+    pub fn note_encoder_restart(&self, now_us: u64) {
+        lock(&self.inner).host.note_encoder_restart(now_us);
     }
 
     /// Bitrate che l'encoder dovrebbe usare adesso (bit/s): cambia con le condizioni della rete.
@@ -1341,6 +1356,13 @@ impl AudioJitterBuffer {
     #[uniffi::constructor]
     pub fn new(sample_rate: u32) -> Arc<Self> {
         Arc::new(AudioJitterBuffer { inner: Mutex::new(AudioJitter::new(JitterConfig::aac(sample_rate))) })
+    }
+
+    /// Come [`AudioJitterBuffer::new`], per il collegamento fuori casa (P2P): ritardo di partenza 200 ms invece di 80,
+    /// fino a 600 (dalla 1.7.2). L'audio si interrompe meno, un po' più in ritardo sull'immagine.
+    #[uniffi::constructor]
+    pub fn new_mobile(sample_rate: u32) -> Arc<Self> {
+        Arc::new(AudioJitterBuffer { inner: Mutex::new(AudioJitter::new(JitterConfig::mobile(sample_rate))) })
     }
 
     /// Un pacchetto audio (non di configurazione); `now_us` è l'orologio locale.

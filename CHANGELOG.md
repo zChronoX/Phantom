@@ -2,6 +2,48 @@
 
 Le note di ogni release vengono prese da qui dalla CI (sezione `## [x.y.z]` che corrisponde al tag `vx.y.z`).
 
+## [1.7.2] - 2026-12-24
+
+Correzioni dopo due settimane di uso misto della 1.7.1 (casa, 5G, auto con e senza CarPlay; sette diagnosi dall'11 al
+23/12). I frame persi stavano quasi sempre sotto l'1%, ma in auto il bitrate mediano scendeva anche a 2,5 Mbit/s e la
+latenza era alta.
+
+### Keyframe
+- **Una richiesta, un keyframe**: l'app chiedeva il keyframe all'encoder a ogni pacchetto in arrivo finché non usciva,
+  e l'ultima ripetizione ne produceva un secondo subito dopo. Nei log ogni richiesta ne costava due. Ora si chiede una
+  volta sola, e di nuovo solo se dopo 0,7 s non è uscito. Un encoder nuovo comincia già da un keyframe e non glielo si
+  chiede più.
+- Una richiesta partita dall'iPhone prima che l'ultimo keyframe potesse arrivargli non ne fa produrre un altro.
+
+### Bitrate in P2P
+- **Un ritardo che sale da solo non strangola più il bitrate**: in auto il ritardo del 5G cresce per i cambi di cella
+  anche quando la rete consegna tutto. Il controllo lo prendeva per una coda causata da Phantom e scendeva del 10% alla
+  volta, con un tetto che frenava la risalita: più di metà delle riduzioni avveniva con il consegnato al 97% e oltre.
+  Ora prova a scendere una volta; continua solo se così il ritardo cala. Sul banco, su un collegamento da 20 Mbit/s con
+  ritardi così, il bitrate medio passa da 3,0 a 10,7 Mbit/s.
+
+### Fluidità
+- **Priorità alta sulla GPU** per la copia dello schermo verso l'encoder, e più risorse chieste all'encoder
+  (`KEY_OPERATING_RATE`). Nei log l'encoder passava lunghi tratti a circa 35 fps con 88 ms di codifica, a 864p come a
+  720p.
+- **Quante immagini tenere in lavorazione nell'encoder lo si decide provando** (da 2 a 5, prima sempre 3): si tiene il
+  valore che dà più frame e, a parità, quello con meno ritardo.
+
+### Audio
+- **Fuori casa il buffer parte da 200 ms** invece di 80 e può arrivare a 600: l'audio si interrompe meno, un po' più in
+  ritardo sull'immagine. In LAN resta com'era.
+- **Il ritardo cresce anche quando l'audio resta a secco**: con blocchi della rete più lunghi del buffer si ripartiva
+  ogni volta con lo stesso ritardo, e quindi si interrompeva di nuovo al blocco dopo. Con la rete tranquilla cala piano.
+
+### Ritorno in LAN
+- **Il telefono comunica il suo indirizzo di casa**: se il router lo cambia, l'iPhone aggiorna quello salvato e prova
+  subito a tornare in LAN. L'11/12 aveva provato per 26 minuti l'indirizzo vecchio. La prima volta serve un collegamento
+  in P2P o in LAN con entrambe le app alla 1.7.2.
+
+### Diagnosi
+- Nel log del Redmi: priorità ottenuta sulla GPU, risorse chieste all'encoder, attesa media prima dell'encoder e
+  immagini ammesse in lavorazione.
+
 ## [1.7.1] - 2026-12-10
 
 Correzioni dopo i test della 1.7.0 del 10/12 a casa. Sul 5G (P2P diretto) il bitrate stava fra 13 e 15 Mbit/s, il

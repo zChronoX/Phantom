@@ -5,6 +5,11 @@ import CoreVideo
 import VideoToolbox
 import QuartzCore
 
+extension Notification.Name {
+    /// L'host ha comunicato un indirizzo in LAN diverso da quello salvato (`id` del dispositivo, `address`).
+    static let phantomHostLanAddress = Notification.Name("phantomHostLanAddress")
+}
+
 /// Modalità di avvio della sessione remota.
 enum RemoteSessionMode: Equatable {
     /// Connessione reale verso l'host Android tramite QUIC con failover automatico LAN → P2P 5G/4G e riconnessione.
@@ -133,6 +138,8 @@ final class RemoteSession: ObservableObject {
     private var returningToLan = false
     /// Tentativi falliti di ritorno in LAN in questa connessione P2P (per il diario: i primi e poi uno ogni 10).
     private var lanProbeFailures = 0
+    /// Ultimo indirizzo in LAN comunicato dall'host (dalla 1.7.2).
+    private var lastHostLan = ""
 
     // Finestra metrica lato client (protetta da `sampleLock`)
     private var windowStart = CACurrentMediaTime()
@@ -153,6 +160,7 @@ final class RemoteSession: ObservableObject {
             generation &+= 1
             stopRequested = false
             currentMode = mode
+            lastHostLan = ""
             reconnectAttempt = 0
             hasConnectedOnce = false
             activeEndpointLabel = ""
@@ -400,6 +408,47 @@ final class RemoteSession: ObservableObject {
                 self.logEvent("LAN di nuovo raggiungibile (\(target.address)): passo dal P2P alla LAN")
                 self.handleDisconnect(reason: "Ritorno in LAN", orderly: false, gen: gen, immediate: true)
             }
+        }
+    }
+
+    /// Il Redmi comunica il suo indirizzo in LAN (dalla 1.7.2): se il router l'ha cambiato si aggiornano il ritorno in
+    /// LAN, i candidati delle riconnessioni e il dispositivo salvato. L'11/12, a casa, si era provato per 26 minuti
+    /// l'indirizzo di prima restando in P2P.
+    private func noteHostLanAddress(_ report: HostReportInfo) {
+        guard let address = EndpointCandidateSelector.hostLanAddress(ipv4: report.lanIpv4, port: report.lanPort) else { return }
+        let change: (cert: Data, inP2p: Bool)? = withLock {
+            guard address != lastHostLan, let mode = currentMode,
+                  case let .remote(endpoints, cert, token, codec, auto) = mode else { return nil }
+            lastHostLan = address
+            // connessione manuale o di prova: si lascia com'è
+            guard endpoints.contains(where: { if case .p2pIroh = $0.target { return true } else { return false } }) else { return nil }
+            let already = endpoints.contains { $0.target == .directQuic(address: address, isLan: true) }
+                && lanProbeTarget.map { $0.address == address } ?? true
+            guard !already else { return nil }
+            currentMode = .remote(
+                endpoints: EndpointCandidateSelector.replacingLan(endpoints, with: address),
+                certificateDer: cert,
+                authToken: token,
+                codec: codec,
+                autoReconnect: auto
+            )
+            let inP2p = p2pClientEndpoint != nil
+            if inP2p {
+                lanProbeTarget = (address, cert)
+                lanProbeFailures = 0
+                nextLanProbeUs = Self.nowUs()
+            }
+            return (cert, inP2p)
+        }
+        guard let change = change else { return }
+        logEvent("Il telefono ha un nuovo indirizzo in LAN: \(address)" + (change.inP2p ? ", lo provo subito" : ""))
+        let id = PhantomSHA256.fingerprintHex(change.cert)
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(
+                name: .phantomHostLanAddress,
+                object: nil,
+                userInfo: ["id": id, "address": address]
+            )
         }
     }
 
@@ -768,7 +817,8 @@ final class RemoteSession: ObservableObject {
             let phantomClient = PhantomClient.newWithAuth(settings: settings, authToken: authToken ?? Data())
             // uscita audio e svuotamenti automatici nel diario (CarPlay, cuffie: dalla 1.6.3)
             audioPlayer.onEvent = { [weak self] text in self?.logEvent(text) }
-            audioPlayer.start()
+            // fuori casa il buffer dell'audio parte con più margine (dalla 1.7.2)
+            audioPlayer.start(mobileLink: conn.isP2p())
 
             let installed = withLock { () -> Bool in
                 guard generation == gen && !stopRequested else { return false }
@@ -1050,6 +1100,7 @@ final class RemoteSession: ObservableObject {
         }
         snap.decoderDrops = drops
         snap.host = client.hostReport()
+        if let h = snap.host { noteHostLanAddress(h) }
 
         // Riepilogo della sessione per la diagnosi (dalla 1.7.1): tutta la telemetria, non solo l'ultimo istante
         var linkName = "LAN"
